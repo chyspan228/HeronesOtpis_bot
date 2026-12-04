@@ -34,6 +34,7 @@ from telegram.constants import ParseMode
 from telegram.error import BadRequest, ChatMigrated
 from telegram.ext import (
     Application,
+    ApplicationHandlerStop,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
@@ -104,6 +105,7 @@ DEFAULT_DB = {
     "banned": [],
     "rosters": {},  # название команды (lower) -> [telegram id игроков]
     "await_vip": {},  # telegram id (строкой) -> id матча, по которому бот ждёт VIP-код
+    "panels": {},  # "chat_id:message_id" -> id админа, открывшего панель в группе (нажимать может только он)
 }
 db = copy.deepcopy(DEFAULT_DB)
 _lock = threading.Lock()
@@ -376,7 +378,30 @@ async def show(update: Update, text: str, kb=None):
 
 
 async def send_new(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str, kb=None):
-    await ctx.bot.send_message(update.effective_chat.id, text, reply_markup=kb, parse_mode=HTML)
+    sent = await ctx.bot.send_message(update.effective_chat.id, text, reply_markup=kb, parse_mode=HTML)
+    if sent.chat.type != "private" and update.effective_user:
+        register_panel(sent, update.effective_user.id)
+
+
+def register_panel(msg, uid: int):
+    """Запоминает, кто открыл панель в группе: кнопки под ней доступны только ему."""
+    panels = db.setdefault("panels", {})
+    panels[f"{msg.chat_id}:{msg.message_id}"] = uid
+    while len(panels) > 300:
+        panels.pop(next(iter(panels)))
+    save()
+
+
+async def panel_gate(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """В группах кнопки панели нажимает только тот, кто её открыл (/start)."""
+    q = update.callback_query
+    msg = q.message
+    if not msg or msg.chat.type == "private":
+        return
+    owner = db.get("panels", {}).get(f"{msg.chat_id}:{msg.message_id}")
+    if owner is not None and q.from_user.id != owner:
+        await q.answer("Эта панель открыта другим админом. Напишите /start, чтобы открыть свою.", show_alert=True)
+        raise ApplicationHandlerStop
 
 
 # ───────────────────────── меню ─────────────────────────
@@ -390,13 +415,13 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if chat.type in ("group", "supergroup") and user and is_admin(user.id):
             touch(update)
             role = "👑 владелец" if is_owner(user.id) else "🛠 админ"
-            await update.effective_message.reply_text(
-                f"Привет! Я бот для отписей команд.\nВаша роль: {role}\n\n"
-                "Меню управления доступно в личных сообщениях с ботом.",
-                reply_markup=InlineKeyboardMarkup(
-                    [[Btn("📩 Открыть бота", url=f"https://t.me/{ctx.bot.username}?start=menu")]]
-                ),
+            sent = await update.effective_message.reply_text(
+                f"Панель бота. Открыл: {esc(user.full_name)} ({role})\n"
+                "Кнопки доступны только ему.\n\nВыберите действие:",
+                reply_markup=main_menu(user.id),
+                parse_mode=HTML,
             )
+            register_panel(sent, user.id)
         return
     touch(update)
     if ctx.args and ctx.args[0].startswith("sign_") and ctx.args[0][5:].isdigit():
@@ -1228,7 +1253,9 @@ async def cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.callback_query.answer()
         await show(update, "Отменено.", main_menu(uid))
     else:
-        await update.message.reply_text("Отменено.", reply_markup=main_menu(uid))
+        sent = await update.message.reply_text("Отменено.", reply_markup=main_menu(uid))
+        if sent.chat.type != "private":
+            register_panel(sent, uid)
     return ConversationHandler.END
 
 
@@ -1960,7 +1987,8 @@ def main():
 
     app = Application.builder().token(BOT_TOKEN).post_init(on_startup).build()
     private = filters.ChatType.PRIVATE
-    text_only = filters.TEXT & ~filters.COMMAND & private
+    text_only = filters.TEXT & ~filters.COMMAND  # диалоги работают и в личке, и в группе (для того, кто в диалоге)
+    private_text = filters.TEXT & ~filters.COMMAND & private
     cancel_fallbacks = [
         CommandHandler("cancel", cancel),
         CallbackQueryHandler(cancel, pattern="^(cancel|menu)$"),
@@ -2023,6 +2051,7 @@ def main():
             allow_reentry=True,
         )
     )
+    app.add_handler(CallbackQueryHandler(panel_gate), group=-1)
     app.add_handler(CommandHandler(["start", "menu"], cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("id", cmd_id))
@@ -2043,7 +2072,7 @@ def main():
     app.add_handler(CallbackQueryHandler(on_ban_cb, pattern=r"^(ban|unban):\d+$"))
     app.add_handler(CallbackQueryHandler(on_cb, pattern=r"^(menu|help|chk|list|settings|admins|teams|bans|lunban:\d+|del:\d+|pub:\d+)$"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.GROUPS, on_reason_group))
-    app.add_handler(MessageHandler(text_only, on_vip_text))
+    app.add_handler(MessageHandler(private_text, on_vip_text))
     app.add_error_handler(on_error)
 
     app.job_queue.run_repeating(tick, interval=15, first=5)
