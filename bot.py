@@ -383,7 +383,20 @@ async def send_new(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str, kb
 
 
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.type != "private":
+    chat = update.effective_chat
+    if chat.type != "private":
+        # В группах /start отвечает только админам бота (владелец + назначенные); остальных игнорируем молча.
+        user = update.effective_user
+        if chat.type in ("group", "supergroup") and user and is_admin(user.id):
+            touch(update)
+            role = "👑 владелец" if is_owner(user.id) else "🛠 админ"
+            await update.effective_message.reply_text(
+                f"Привет! Я бот для отписей команд.\nВаша роль: {role}\n\n"
+                "Меню управления доступно в личных сообщениях с ботом.",
+                reply_markup=InlineKeyboardMarkup(
+                    [[Btn("📩 Открыть бота", url=f"https://t.me/{ctx.bot.username}?start=menu")]]
+                ),
+            )
         return
     touch(update)
     if ctx.args and ctx.args[0].startswith("sign_") and ctx.args[0][5:].isdigit():
