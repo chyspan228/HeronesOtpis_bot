@@ -5,8 +5,7 @@
   BOT_TOKEN          - токен бота
   OWNER_ID           - Telegram ID владельца (назначает админов)
   POSTS_CHAT_ID      - группа, куда бот публикует «Приглашение на отписи»
-  RESULTS_CHAT_ID    - группа, куда приходят результаты (скриншоты) от игроков
-  REVIEW_CHAT_ID     - группа с карточками проверки (отпись / VIP-код); если не задана - RESULTS_CHAT_ID
+  REVIEW_CHAT_ID     - группа с карточками проверки (отпись / VIP-код); обязательна для проверки отписей
   TECH_LOSS_CHAT_ID  - куда бот пишет автоматический счёт 3:0 / 3:3 за неотпись
   (необязательно) TIMEZONE, REPORT_USER, GIST_ID, GIST_TOKEN, PORT
 
@@ -14,7 +13,6 @@
 - Админы создают матчи (команды, 🔑 кто делает приват, время, за сколько минут публиковать приглашение).
 - Игроки отписываются за команду (один человек на команду), админы проверяют отписи.
 - Игрок команды с 🔑 присылает VIP-код боту, бот пересылает его сопернику; есть «Передать хост».
-- Кнопка «Отправить результаты»: 2 скриншота + подпись -> бот пересылает в группу результатов.
 - Кнопка «Как пользоваться ботом?» - инструкция для всех пользователей.
 - Не отписались за отведённое время - автоматический счёт 3:0 (или 3:3).
 """
@@ -31,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from zoneinfo import ZoneInfo
 
 from telegram import InlineKeyboardButton as Btn
-from telegram import InlineKeyboardMarkup, InputMediaPhoto, ReplyParameters, Update
+from telegram import InlineKeyboardMarkup, ReplyParameters, Update
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, ChatMigrated
 from telegram.ext import (
@@ -79,7 +77,6 @@ def _parse_int(name: str) -> int:
 BOT_TOKEN = _env_clean("BOT_TOKEN")
 OWNER_ID = _parse_int("OWNER_ID")
 POSTS_CHAT_ID = _parse_chat("POSTS_CHAT_ID")
-RESULTS_CHAT_ID = _parse_chat("RESULTS_CHAT_ID")
 REVIEW_CHAT_ID = _parse_chat("REVIEW_CHAT_ID")
 TECH_LOSS_CHAT_ID = _parse_chat("TECH_LOSS_CHAT_ID")
 TZ_NAME = os.getenv("TIMEZONE", "Europe/Moscow")
@@ -242,19 +239,14 @@ def posts_chat():
     return POSTS_CHAT_ID
 
 
-def results_chat():
-    """Группа для результатов (RESULTS_CHAT_ID)."""
-    return RESULTS_CHAT_ID
-
-
 def tech_chat():
-    """Куда писать автоматический счёт (TECH_LOSS_CHAT_ID); если не задан - в чат постов, затем в результаты."""
-    return TECH_LOSS_CHAT_ID or POSTS_CHAT_ID or RESULTS_CHAT_ID
+    """Куда писать автоматический счёт (TECH_LOSS_CHAT_ID); если не задан - в чат постов."""
+    return TECH_LOSS_CHAT_ID or POSTS_CHAT_ID
 
 
 def review_chat():
-    """Группа для карточек проверки (REVIEW_CHAT_ID); если не задана - группа результатов."""
-    return REVIEW_CHAT_ID or RESULTS_CHAT_ID
+    """Группа для карточек проверки (REVIEW_CHAT_ID)."""
+    return REVIEW_CHAT_ID
 
 
 def fmt_chat(v) -> str:
@@ -353,7 +345,6 @@ def resolve_user(arg: str):
 def main_menu(uid: int) -> InlineKeyboardMarkup:
     rows = [
         [Btn("✍️ Отписаться", callback_data="signmenu")],
-        [Btn("📸 Отправить результаты", callback_data="res")],
         [Btn("❓ Как пользоваться ботом?", callback_data="help")],
     ]
     if is_admin(uid):
@@ -424,15 +415,10 @@ def help_text(uid: int) -> str:
         "отправьте код сообщением в бот и нажмите «✅ Отправить» — бот перешлёт его сопернику. "
         "Не получается создать сервер? Нажмите «🔁 Передать хост» — запрос уйдёт сопернику (всего 2 попытки).\n"
         "• Если 🔑 у соперника — VIP-код придёт вам от бота в личные сообщения.\n\n"
-        "<b>4. Отправка результатов</b>\n"
-        "После матча нажмите «📸 Отправить результаты» и пришлите <b>2 скриншота</b> "
-        "<b>как фото</b> (не файлом) с подписью со счётом, например: <i>Ливерпуль 3:1 Барселона</i>. "
-        "Можно одним альбомом (подпись — к фото) или по очереди, подпись можно написать отдельным сообщением. "
-        "Бот сам перешлёт всё в группу результатов и подтвердит отправку.\n\n"
         "<b>Важно</b>\n"
         "• Обязательно нажмите /start в этом боте — иначе он не сможет написать вам в личку "
         "(VIP-код, ответ админа).\n"
-        "• За отправку неверных данных админ может заблокировать пользователя."
+        "• За нарушения админ может заблокировать пользователя."
     )
     if is_admin(uid):
         text += (
@@ -473,7 +459,6 @@ async def check_chats(bot) -> str:
     me = await bot.get_me()
     items = [
         ("POSTS_CHAT_ID (приглашения)", POSTS_CHAT_ID),
-        ("RESULTS_CHAT_ID (результаты)", RESULTS_CHAT_ID),
         ("REVIEW_CHAT_ID (проверка)", REVIEW_CHAT_ID),
         ("TECH_LOSS_CHAT_ID (авто-счёт)", TECH_LOSS_CHAT_ID),
     ]
@@ -595,7 +580,7 @@ async def on_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         else:
             text = "🚫 <b>Блокировки</b>\n\nЗаблокированных нет."
             rows = []
-        text += "\n\nБлокировать можно кнопкой под результатами в группе или командой /ban."
+        text += "\n\nБлокировать можно кнопкой «🚫 Бан» на карточке проверки или командой /ban."
         rows.append([Btn("⬅️ Меню", callback_data="menu")])
         await show(update, text, InlineKeyboardMarkup(rows))
 
@@ -609,9 +594,7 @@ async def on_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             "⚙️ <b>Настройки</b>\n\n"
             "Чаты задаются переменными окружения (Render → Environment):\n"
             f"• POSTS_CHAT_ID (приглашения): {fmt_chat(POSTS_CHAT_ID)}\n"
-            f"• RESULTS_CHAT_ID (результаты): {fmt_chat(RESULTS_CHAT_ID)}\n"
-            f"• REVIEW_CHAT_ID (проверка): {fmt_chat(REVIEW_CHAT_ID)}"
-            f"{'' if REVIEW_CHAT_ID else ' → используется RESULTS_CHAT_ID'}\n"
+            f"• REVIEW_CHAT_ID (проверка): {fmt_chat(REVIEW_CHAT_ID)}\n"
             f"• TECH_LOSS_CHAT_ID (авто-счёт): {fmt_chat(TECH_LOSS_CHAT_ID)}\n\n"
             f"Куда отписываться: {esc(db.get('report_user') or REPORT_DEFAULT)}\n"
             f"Часовой пояс: {esc(TZ_NAME)}\n\n"
@@ -1012,10 +995,10 @@ async def on_ban_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             db["banned"].append(uid)
             save()
         await q.answer("Заблокирован")
-        text = f"🚫 {user_label(uid)} заблокирован: отправка результатов закрыта."
+        text = f"🚫 {user_label(uid)} заблокирован: отписи закрыты."
         kb = InlineKeyboardMarkup([[Btn("✅ Разблокировать", callback_data=f"unban:{uid}")]])
         try:
-            await ctx.bot.send_message(uid, "🚫 Вы заблокированы админом и больше не можете отправлять результаты.")
+            await ctx.bot.send_message(uid, "🚫 Вы заблокированы админом и больше не можете отписываться.")
         except Exception:
             pass
     else:
@@ -1478,7 +1461,7 @@ def _who_link(uid: int) -> str:
 
 
 async def post_review(ctx, m: dict, kind: str, idx: int, uid: int, code: str = "") -> bool:
-    """Отправляет в группу результатов карточку для админа: Принять / Отклонить / Бан."""
+    """Отправляет в группу проверки карточку для админа: Принять / Отклонить / Бан."""
     chat = review_chat()
     if not chat:
         return False
@@ -1914,240 +1897,6 @@ async def tick(ctx: ContextTypes.DEFAULT_TYPE):
         save()
 
 
-# ───────────────────────── результаты ─────────────────────────
-
-R_PHOTOS, R_CAPTION = range(10, 12)
-
-RES_PROMPT = (
-    "📸 <b>Отправка результатов</b>\n\n"
-    "Пришлите <b>2 скриншота</b> со счётом и подписью (например: <i>Ливерпуль 3:1 Барселона</i>).\n"
-    "• Можно одним альбомом (подпись — к фото) или по очереди.\n"
-    "• Подпись можно написать и отдельным сообщением.\n"
-    "• Отправляйте как <b>фото</b>, не как файл."
-)
-
-
-def _remember_group(ctx: ContextTypes.DEFAULT_TYPE, gid):
-    """Запоминаем id альбомов, чтобы не отвечать на каждое фото альбома отдельно."""
-    if not gid:
-        return
-    groups = ctx.bot_data.setdefault("res_groups", [])
-    if gid not in groups:
-        groups.append(gid)
-        del groups[:-200]
-
-
-def build_caption(caption: str, who: str) -> str:
-    """Подпись к фото: лимит Telegram - 1024 символа уже после HTML-экранирования."""
-    text = (caption or "").strip()
-    while True:
-        cap = (esc(text) + "\n\n" if text else "") + f"👤 {who}"
-        if len(cap) <= 1000 or not text:
-            return cap
-        text = text[: int(len(text) * 0.8)]
-
-
-def user_link(uid: int, name: str, username) -> str:
-    s = f'<a href="tg://user?id={uid}">{esc((name or str(uid))[:64])}</a>'
-    if username:
-        s += f" (@{esc(username)})"
-    return s
-
-
-async def notify_owner(ctx: ContextTypes.DEFAULT_TYPE, text: str):
-    if not OWNER_ID:
-        return
-    try:
-        await ctx.bot.send_message(OWNER_ID, text, parse_mode=HTML)
-    except Exception:
-        log.exception("Не удалось написать владельцу")
-
-
-async def res_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    if is_banned(q.from_user.id):
-        await q.answer("Вы заблокированы и не можете отправлять результаты.", show_alert=True)
-        return ConversationHandler.END
-    if not results_chat():
-        await q.answer("Группа для результатов ещё не настроена. Сообщите админу.", show_alert=True)
-        return ConversationHandler.END
-    await q.answer()
-    touch(update)
-    ctx.user_data["shots"] = []
-    ctx.user_data["caption"] = None
-    await show(update, RES_PROMPT, CANCEL_KB)
-    return R_PHOTOS
-
-
-async def res_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    msg = update.message
-    _remember_group(ctx, msg.media_group_id)
-    shots = ctx.user_data.setdefault("shots", [])
-    if msg.caption:
-        ctx.user_data["caption"] = msg.caption
-    if len(shots) >= 2:
-        # лишнее фото (например, третье в альбоме) игнорируем
-        if ctx.user_data.get("caption"):
-            return await res_send(update, ctx)
-        if not msg.media_group_id:
-            await msg.reply_text("Скриншоты уже получены. Напишите подпись текстом.", reply_markup=CANCEL_KB)
-        return R_CAPTION
-    shots.append(msg.photo[-1].file_id)
-    if len(shots) < 2:
-        if not msg.media_group_id:
-            await msg.reply_text("Принят 1 из 2. Пришлите второй скриншот.", reply_markup=CANCEL_KB)
-        return R_PHOTOS
-    if ctx.user_data.get("caption"):
-        return await res_send(update, ctx)
-    await msg.reply_text(
-        "Теперь напишите подпись текстом (например: «Ливерпуль 3:1 Барселона»).", reply_markup=CANCEL_KB
-    )
-    return R_CAPTION
-
-
-async def res_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """Текст в процессе отправки результатов: это подпись."""
-    text = (update.message.text or "").strip()
-    if not text:
-        return R_PHOTOS if len(ctx.user_data.get("shots", [])) < 2 else R_CAPTION
-    ctx.user_data["caption"] = text
-    if len(ctx.user_data.get("shots", [])) >= 2:
-        return await res_send(update, ctx)
-    await update.message.reply_text("Подпись сохранена. Теперь пришлите скриншоты (2 штуки).", reply_markup=CANCEL_KB)
-    return R_PHOTOS
-
-
-async def res_not_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "Отправьте скриншоты именно как <b>фото</b> (не как файл/документ).", parse_mode=HTML, reply_markup=CANCEL_KB
-    )
-    return R_PHOTOS if len(ctx.user_data.get("shots", [])) < 2 else R_CAPTION
-
-
-async def send_results(ctx: ContextTypes.DEFAULT_TYPE, uid: int, name: str, username, shots: list, caption: str):
-    """Отправляет результаты в группу. Возвращает (успех, текст ошибки)."""
-    chat = results_chat()
-    if not chat:
-        return False, "не задана переменная RESULTS_CHAT_ID"
-    who = user_link(uid, name, username)
-    cap = build_caption(caption, who)
-    try:
-        msgs = await ctx.bot.send_media_group(
-            chat,
-            [InputMediaPhoto(shots[0], caption=cap, parse_mode=HTML), InputMediaPhoto(shots[1])],
-        )
-        first_id = msgs[0].message_id
-    except Exception as e1:
-        log.warning("send_media_group не удался (%s), отправляю фото по одному", e1)
-        try:
-            first = await ctx.bot.send_photo(chat, shots[0], caption=cap, parse_mode=HTML)
-            await ctx.bot.send_photo(
-                chat, shots[1], reply_parameters=ReplyParameters(message_id=first.message_id, allow_sending_without_reply=True)
-            )
-            first_id = first.message_id
-        except Exception as e2:
-            log.exception("Не удалось отправить результаты")
-            return False, f"{type(e2).__name__}: {e2}"
-    try:
-        await ctx.bot.send_message(
-            chat,
-            f"👆 Скриншоты от {who}\nЕсли прислали не то, что нужно, админ может заблокировать отправителя.",
-            parse_mode=HTML,
-            reply_parameters=ReplyParameters(message_id=first_id, allow_sending_without_reply=True),
-            reply_markup=InlineKeyboardMarkup([[Btn("🚫 Заблокировать", callback_data=f"ban:{uid}")]]),
-        )
-    except Exception:
-        log.exception("Не удалось отправить кнопку блокировки")
-    return True, ""
-
-
-def _res_fail_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        [[Btn("🔁 Повторить отправку", callback_data="resretry")], [Btn("⬅️ Меню", callback_data="menu")]]
-    )
-
-
-async def _report_res_failure(ctx: ContextTypes.DEFAULT_TYPE, uid: int, name: str, err: str):
-    await notify_owner(
-        ctx,
-        f"⚠️ <b>Результаты не дошли до группы</b>\nОт: {user_link(uid, name, None)}\n"
-        f"RESULTS_CHAT_ID: <code>{esc(results_chat())}</code>\nОшибка: <code>{esc(err)}</code>\n\n"
-        "Проверьте, что бот добавлен в группу, а ID верный (команда /chats).",
-    )
-
-
-async def res_caption(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    return await res_text(update, ctx)
-
-
-async def res_send(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    u = update.effective_user
-    if is_banned(u.id):
-        ctx.user_data.clear()
-        await send_new(update, ctx, "🚫 Вы заблокированы и не можете отправлять результаты.")
-        return ConversationHandler.END
-    shots = list(ctx.user_data.get("shots", []))[:2]
-    caption = (ctx.user_data.get("caption") or "").strip()
-    ctx.user_data.clear()
-    if len(shots) < 2:
-        await send_new(update, ctx, "Нужно 2 скриншота. Нажмите «📸 Отправить результаты» и начните заново.", main_menu(u.id))
-        return ConversationHandler.END
-    ok, err = await send_results(ctx, u.id, u.full_name, u.username, shots, caption)
-    if ok:
-        ctx.bot_data.get("pending_res", {}).pop(u.id, None)
-        await send_new(update, ctx, "✅ Результаты отправлены.", main_menu(u.id))
-    else:
-        ctx.bot_data.setdefault("pending_res", {})[u.id] = {
-            "name": u.full_name, "username": u.username, "shots": shots, "caption": caption,
-        }
-        await send_new(
-            update,
-            ctx,
-            "⚠️ Не удалось отправить результаты. Скриншоты сохранены — нажмите «Повторить отправку». "
-            "Если не получится, сообщите админу.",
-            _res_fail_kb(),
-        )
-        await _report_res_failure(ctx, u.id, u.full_name, err)
-    return ConversationHandler.END
-
-
-async def on_res_retry(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    uid = q.from_user.id
-    pend = ctx.bot_data.get("pending_res", {}).get(uid)
-    if not pend:
-        await q.answer("Нечего повторять — отправьте результаты заново.", show_alert=True)
-        await show(update, "Выберите действие:", main_menu(uid))
-        return
-    if is_banned(uid):
-        await q.answer("Вы заблокированы.", show_alert=True)
-        return
-    await q.answer("Отправляю…")
-    ok, err = await send_results(ctx, uid, pend["name"], pend["username"], pend["shots"], pend["caption"])
-    if ok:
-        ctx.bot_data["pending_res"].pop(uid, None)
-        await show(update, "✅ Результаты отправлены.", main_menu(uid))
-    else:
-        await show(
-            update,
-            "⚠️ Снова не получилось отправить результаты. Сообщите админу — он уже получил уведомление об ошибке.",
-            _res_fail_kb(),
-        )
-        await _report_res_failure(ctx, uid, pend["name"], err)
-
-
-async def stray_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """Фото вне процесса отправки результатов."""
-    gid = update.message.media_group_id
-    if gid and gid in ctx.bot_data.get("res_groups", []):
-        return
-    _remember_group(ctx, gid)
-    await update.message.reply_text(
-        "Чтобы отправить результаты, сначала нажмите «📸 Отправить результаты», а затем пришлите скриншоты.",
-        reply_markup=main_menu(update.effective_user.id),
-    )
-
-
 async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
     log.error("Ошибка в обработчике", exc_info=ctx.error)
 
@@ -2261,28 +2010,6 @@ def main():
             allow_reentry=True,
         )
     )
-    app.add_handler(
-        ConversationHandler(
-            entry_points=[CallbackQueryHandler(res_start, pattern="^res$")],
-            states={
-                R_PHOTOS: [
-                    MessageHandler(filters.PHOTO & private, res_photo),
-                    MessageHandler(filters.Document.ALL & private, res_not_photo),
-                    MessageHandler(text_only, res_text),
-                ],
-                R_CAPTION: [
-                    MessageHandler(filters.PHOTO & private, res_photo),
-                    MessageHandler(filters.Document.ALL & private, res_not_photo),
-                    MessageHandler(text_only, res_caption),
-                ],
-            },
-            fallbacks=cancel_fallbacks,
-            allow_reentry=True,
-        )
-    )
-
-    app.add_handler(MessageHandler(filters.PHOTO & private, stray_photo))
-    app.add_handler(CallbackQueryHandler(on_res_retry, pattern=r"^resretry$"))
     app.add_handler(CommandHandler(["start", "menu"], cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("id", cmd_id))
