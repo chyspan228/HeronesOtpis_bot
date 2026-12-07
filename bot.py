@@ -16,6 +16,7 @@
 - Кнопка «Как пользоваться ботом?» - инструкция для всех пользователей.
 - Не отписались за отведённое время - автоматический счёт 3:0 (или 3:3).
 """
+import asyncio
 import copy
 import html
 import json
@@ -23,6 +24,7 @@ import logging
 import os
 import re
 import threading
+import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -111,56 +113,106 @@ db = copy.deepcopy(DEFAULT_DB)
 _lock = threading.Lock()
 
 
+_gist_synced = True  # False - Gist настроен, но данные не удалось получить: пустую базу в Gist не пишем
+_push_cv = threading.Condition()
+_push_payload = None
+
+
 def gist_pull():
+    """Данные из Gist. None - ошибка/нет настроек, {} - Gist пуст, иначе словарь данных."""
     if not (GIST_ID and GIST_TOKEN):
         return None
-    try:
-        req = urllib.request.Request(
-            f"https://api.github.com/gists/{GIST_ID}",
-            headers={
-                "Authorization": f"Bearer {GIST_TOKEN}",
-                "Accept": "application/vnd.github+json",
-                "User-Agent": "signup-bot",
-            },
-        )
-        with urllib.request.urlopen(req, timeout=15) as r:
-            files = json.load(r)["files"]
-        content = files.get("data.json", {}).get("content")
-        return json.loads(content) if content else None
-    except Exception:
-        log.exception("Не удалось загрузить данные из Gist")
-        return None
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(
+                f"https://api.github.com/gists/{GIST_ID}",
+                headers={
+                    "Authorization": f"Bearer {GIST_TOKEN}",
+                    "Accept": "application/vnd.github+json",
+                    "User-Agent": "signup-bot",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=15) as r:
+                files = json.load(r)["files"]
+            content = files.get("data.json", {}).get("content")
+            return json.loads(content) if content else {}
+        except Exception:
+            log.exception("Не удалось загрузить данные из Gist (попытка %s/3)", attempt + 1)
+            time.sleep(2)
+    return None
 
 
 def gist_push(payload: str):
-    try:
-        body = json.dumps({"files": {"data.json": {"content": payload}}}).encode()
-        req = urllib.request.Request(
-            f"https://api.github.com/gists/{GIST_ID}",
-            data=body,
-            method="PATCH",
-            headers={
-                "Authorization": f"Bearer {GIST_TOKEN}",
-                "Accept": "application/vnd.github+json",
-                "Content-Type": "application/json",
-                "User-Agent": "signup-bot",
-            },
-        )
-        urllib.request.urlopen(req, timeout=15).close()
-    except Exception:
-        log.exception("Не удалось сохранить данные в Gist")
+    for attempt in range(3):
+        try:
+            body = json.dumps({"files": {"data.json": {"content": payload}}}).encode()
+            req = urllib.request.Request(
+                f"https://api.github.com/gists/{GIST_ID}",
+                data=body,
+                method="PATCH",
+                headers={
+                    "Authorization": f"Bearer {GIST_TOKEN}",
+                    "Accept": "application/vnd.github+json",
+                    "Content-Type": "application/json",
+                    "User-Agent": "signup-bot",
+                },
+            )
+            urllib.request.urlopen(req, timeout=15).close()
+            return
+        except Exception:
+            log.exception("Не удалось сохранить данные в Gist (попытка %s/3)", attempt + 1)
+            time.sleep(2)
+
+
+def _gist_worker():
+    """Один поток-писатель: всегда отправляет самую свежую версию, старые не перезатирают новые."""
+    global _push_payload
+    while True:
+        with _push_cv:
+            while _push_payload is None:
+                _push_cv.wait()
+            payload, _push_payload = _push_payload, None
+        gist_push(payload)
+
+
+def gist_enqueue(payload: str):
+    global _push_payload
+    with _push_cv:
+        _push_payload = payload
+        _push_cv.notify()
+
+
+def normalize():
+    """Приводит данные к ожидаемому виду (на случай старого/повреждённого data.json)."""
+    for key, default in DEFAULT_DB.items():
+        if not isinstance(db.get(key), type(default)):
+            db[key] = copy.deepcopy(default)
+    db["admins"] = [int(x) for x in db["admins"] if str(x).lstrip("-").isdigit()]
+    db["banned"] = [int(x) for x in db["banned"] if str(x).lstrip("-").isdigit()]
+    for m in db["matches"]:
+        if not isinstance(m.get("signed"), list):
+            m["signed"] = []
+        if not isinstance(m.get("signers"), dict):
+            m["signers"] = {}
+        m["signers"] = {str(k): v for k, v in m["signers"].items()}
+        m["signed"] = [int(i) for i in m["signed"] if str(i).isdigit()]
 
 
 def load():
-    global db
+    global db, _gist_synced
     data = gist_pull()
-    if data is None and os.path.exists(DATA_FILE):
+    gist_failed = bool(GIST_ID and GIST_TOKEN) and data is None
+    if not data and os.path.exists(DATA_FILE):
         try:
             with open(DATA_FILE, encoding="utf-8") as f:
                 data = json.load(f)
         except Exception:
             log.exception("Не удалось прочитать %s", DATA_FILE)
+    if gist_failed and not data:
+        _gist_synced = False
+        log.error("Gist недоступен и локальных данных нет: запись в Gist отключена, пока данные не загрузятся")
     db = {**copy.deepcopy(DEFAULT_DB), **(data or {})}
+    normalize()
     if len(db.get("teams") or []) > int(db.get("slot_count") or 0):
         db["slot_count"] = min(MAX_SLOTS, len(db["teams"]))
     fit_slots()
@@ -170,12 +222,14 @@ def save():
     with _lock:
         payload = json.dumps(db, ensure_ascii=False, indent=1)
         try:
-            with open(DATA_FILE, "w", encoding="utf-8") as f:
+            tmp = DATA_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
                 f.write(payload)
+            os.replace(tmp, DATA_FILE)  # атомарно: файл не повредится при сбое посреди записи
         except Exception:
             log.exception("Не удалось записать %s", DATA_FILE)
-    if GIST_ID and GIST_TOKEN:
-        threading.Thread(target=gist_push, args=(payload,), daemon=True).start()
+    if GIST_ID and GIST_TOKEN and _gist_synced:
+        gist_enqueue(payload)
 
 
 # ───────────────────────── утилиты ─────────────────────────
@@ -206,6 +260,26 @@ def user_label(uid: int) -> str:
 def filled_teams() -> list:
     return [t for t in db["teams"] if t]
 
+
+
+async def safe_answer(q, *args, **kwargs):
+    """q.answer(), который не роняет обработчик (старая кнопка, повторный ответ и т.п.)."""
+    try:
+        await safe_answer(q, *args, **kwargs)
+    except Exception as e:
+        log.debug("callback answer: %s", e)
+
+
+def clip(text: str, limit: int = 4000) -> str:
+    """Обрезает слишком длинный текст по границе абзаца (лимит Telegram - 4096)."""
+    if len(text) <= limit:
+        return text
+    cut = text.rfind("\n\n", 0, limit - 20)
+    if cut < limit // 2:
+        cut = text.rfind("\n", 0, limit - 20)
+    if cut < 0:
+        cut = limit - 20
+    return text[:cut] + "\n\n…"
 
 
 def esc(s) -> str:
@@ -367,14 +441,32 @@ CANCEL_KB = InlineKeyboardMarkup([[Btn("✖️ Отмена", callback_data="can
 
 
 async def show(update: Update, text: str, kb=None):
+    text = clip(text)
     q = update.callback_query
     if q:
         try:
             await q.edit_message_text(text, reply_markup=kb, parse_mode=HTML)
-        except BadRequest:
-            pass
+            return
+        except BadRequest as e:
+            if "not modified" in str(e).lower():
+                return
+            log.exception("show(): не удалось обновить сообщение")
+        except Exception:
+            log.exception("show(): ошибка при обновлении сообщения")
+        plain = html.unescape(re.sub(r"<[^>]+>", "", text))
+        for kwargs in ({"parse_mode": HTML}, {}):
+            try:
+                await q.message.reply_text(text if kwargs else plain, reply_markup=kb, **kwargs)
+                return
+            except Exception:
+                log.exception("show(): не удалось отправить новым сообщением")
     else:
-        await update.effective_message.reply_text(text, reply_markup=kb, parse_mode=HTML)
+        try:
+            await update.effective_message.reply_text(text, reply_markup=kb, parse_mode=HTML)
+        except BadRequest:
+            log.exception("show(): HTML не принят, отправляю простым текстом")
+            plain = html.unescape(re.sub(r"<[^>]+>", "", text))
+            await update.effective_message.reply_text(plain, reply_markup=kb)
 
 
 async def send_new(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str, kb=None):
@@ -400,7 +492,7 @@ async def panel_gate(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     owner = db.get("panels", {}).get(f"{msg.chat_id}:{msg.message_id}")
     if owner is not None and q.from_user.id != owner:
-        await q.answer("Эта панель открыта другим админом. Напишите /start, чтобы открыть свою.", show_alert=True)
+        await safe_answer(q, "Эта панель открыта другим админом. Напишите /start, чтобы открыть свою.", show_alert=True)
         raise ApplicationHandlerStop
 
 
@@ -548,8 +640,9 @@ async def cmd_chats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def on_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
     d = q.data
+    if not d.startswith("pub:"):
+        await safe_answer(q)
     uid = q.from_user.id
 
     if d == "menu":
@@ -591,9 +684,9 @@ async def on_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await post_invite(ctx, m)
             m["posted"] = True
             save()
-            await q.answer("Опубликовано ✅", show_alert=True)
+            await safe_answer(q, "Опубликовано ✅", show_alert=True)
         except Exception as e:
-            await q.answer(f"Не удалось: {e}", show_alert=True)
+            await safe_answer(q, f"Не удалось: {e}", show_alert=True)
         q.data = "list"
         await on_cb(update, ctx)
 
@@ -692,9 +785,9 @@ async def show_teams(update: Update):
 async def sc_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if not is_admin(q.from_user.id):
-        await q.answer("Нет доступа", show_alert=True)
+        await safe_answer(q, "Нет доступа", show_alert=True)
         return ConversationHandler.END
-    await q.answer()
+    await safe_answer(q)
     fit_slots()
     kb = InlineKeyboardMarkup(
         [
@@ -726,7 +819,7 @@ async def _set_count(update: Update, ctx: ContextTypes.DEFAULT_TYPE, n: int):
 
 async def sc_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
+    await safe_answer(q)
     return await _set_count(update, ctx, int(q.data.split(":")[1]))
 
 
@@ -744,9 +837,9 @@ async def sc_txt(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def slot_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if not is_admin(q.from_user.id):
-        await q.answer("Нет доступа", show_alert=True)
+        await safe_answer(q, "Нет доступа", show_alert=True)
         return ConversationHandler.END
-    await q.answer()
+    await safe_answer(q)
     fit_slots()
     i = int(q.data.split(":")[1])
     if i >= len(db["teams"]):
@@ -782,7 +875,7 @@ async def slot_name(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def slot_clear(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
+    await safe_answer(q)
     i = ctx.user_data.pop("slot", None)
     if i is not None and i < len(db["teams"]):
         db["teams"][i] = ""
@@ -797,9 +890,9 @@ async def slot_clear(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def tadd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if not is_admin(q.from_user.id):
-        await q.answer("Нет доступа", show_alert=True)
+        await safe_answer(q, "Нет доступа", show_alert=True)
         return ConversationHandler.END
-    await q.answer()
+    await safe_answer(q)
     await show(
         update,
         "Пришлите названия команд, по одной на строку. Они займут свободные слоты по порядку.",
@@ -1021,18 +1114,18 @@ async def cmd_roster(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def on_ban_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if not is_admin(q.from_user.id):
-        await q.answer("Только для админов", show_alert=True)
+        await safe_answer(q, "Только для админов", show_alert=True)
         return
     action, uid_s = q.data.split(":")
     uid = int(uid_s)
     if action == "ban":
         if is_admin(uid):
-            await q.answer("Нельзя заблокировать админа", show_alert=True)
+            await safe_answer(q, "Нельзя заблокировать админа", show_alert=True)
             return
         if uid not in db["banned"]:
             db["banned"].append(uid)
             save()
-        await q.answer("Заблокирован")
+        await safe_answer(q, "Заблокирован")
         text = f"🚫 {user_label(uid)} заблокирован: отписи закрыты."
         kb = InlineKeyboardMarkup([[Btn("✅ Разблокировать", callback_data=f"unban:{uid}")]])
         try:
@@ -1043,7 +1136,7 @@ async def on_ban_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if uid in db["banned"]:
             db["banned"].remove(uid)
             save()
-        await q.answer("Разблокирован")
+        await safe_answer(q, "Разблокирован")
         text = f"✅ {user_label(uid)} разблокирован."
         kb = InlineKeyboardMarkup([[Btn("🚫 Заблокировать снова", callback_data=f"ban:{uid}")]])
     try:
@@ -1082,9 +1175,9 @@ def pick_hint() -> str:
 async def new_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if not is_admin(q.from_user.id):
-        await q.answer("Нет доступа", show_alert=True)
+        await safe_answer(q, "Нет доступа", show_alert=True)
         return ConversationHandler.END
-    await q.answer()
+    await safe_answer(q)
     ctx.user_data["m"] = {"teams": [], "n": 2}
     return await ask_team(update, ctx)
 
@@ -1121,7 +1214,7 @@ async def got_team_txt(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def got_team_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
+    await safe_answer(q)
     i = int(q.data.split(":")[1])
     if i >= len(db["teams"]) or not db["teams"][i]:
         return TEAM
@@ -1139,7 +1232,7 @@ async def ask_key(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def got_key(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
+    await safe_answer(q)
     ctx.user_data["m"]["key"] = int(q.data.split(":")[1])
     await show(
         update,
@@ -1175,7 +1268,7 @@ async def got_when(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def got_lead_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
+    await safe_answer(q)
     return await ask_wait(update, ctx, int(q.data.split(":")[1]))
 
 
@@ -1207,7 +1300,7 @@ async def ask_wait(update: Update, ctx: ContextTypes.DEFAULT_TYPE, lead: int):
 
 async def got_wait_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
+    await safe_answer(q)
     return await finish_match(update, ctx, int(q.data.split(":")[1]))
 
 
@@ -1250,7 +1343,7 @@ async def cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     ctx.user_data.clear()
     uid = update.effective_user.id
     if update.callback_query:
-        await update.callback_query.answer()
+        await safe_answer(update.callback_query)
         await show(update, "Отменено.", main_menu(uid))
     else:
         sent = await update.message.reply_text("Отменено.", reply_markup=main_menu(uid))
@@ -1292,7 +1385,7 @@ async def post_invite(ctx: ContextTypes.DEFAULT_TYPE, m: dict):
 
 
 async def refresh_invite(ctx: ContextTypes.DEFAULT_TYPE, m: dict):
-    """Перерисовывает пост приглашения: ❌ -> ✅ у отписавшихся команд."""
+    """Перерисовывает пост приглашения: ❌ -> ✅ у отписавшихся команд. Ошибки не пробрасывает."""
     if not m.get("msg_id"):
         return
     try:
@@ -1306,6 +1399,8 @@ async def refresh_invite(ctx: ContextTypes.DEFAULT_TYPE, m: dict):
     except BadRequest as e:
         if "not modified" not in str(e).lower():
             log.exception("Не удалось обновить приглашение #%s", m["id"])
+    except Exception:
+        log.exception("Не удалось обновить приглашение #%s (сеть/лимиты)", m["id"])
 
 
 def find_match(mid: int):
@@ -1386,8 +1481,9 @@ async def do_sign(uid: int, ctx: ContextTypes.DEFAULT_TYPE, mid: int, idx: int):
     teams = m_teams(m)
     if not 1 <= idx <= len(teams):
         return "Такой команды в матче нет.", False
-    signed = m.setdefault("signed", [])
     signers = m.setdefault("signers", {})
+    taken_slots(m)  # чистим «призраков»
+    signed = m["signed"]
     if idx in signed:
         return f"За «{esc(teams[idx - 1])}» уже отписались ✅", False
     if team_of(m, uid):
@@ -1430,6 +1526,17 @@ async def handle_sign(update: Update, ctx: ContextTypes.DEFAULT_TYPE, mid: int):
     await show_sign_menu(update, update.effective_user.id)
 
 
+def taken_slots(m: dict) -> set:
+    """Номера команд, за которые РЕАЛЬНО кто-то отписался (есть отписавшийся игрок).
+    Если в signed остался «призрак» без игрока в signers - слот считается свободным и самоисцеляется."""
+    signed = m.setdefault("signed", [])
+    signers = m.get("signers", {})
+    ghosts = [i for i in signed if str(i) not in signers and i not in confirmed_list(m)]
+    for i in ghosts:
+        signed.remove(i)
+    return set(signed)
+
+
 def open_invites() -> list:
     """Опубликованные приглашения, на которые ещё можно отписаться."""
     return [
@@ -1451,7 +1558,7 @@ async def show_sign_menu(update: Update, uid: int, note: str = ""):
     lines, rows = [], []
     for m in items:
         teams = m_teams(m)
-        signed = m.get("signed", [])
+        signed = taken_slots(m)
         status = "  ".join(f"{esc(t)} {'✅' if i in signed else '⏳'}" for i, t in enumerate(teams, 1))
         lines.append(f"<b>{match_title(m)}</b>\n{status}")
         if team_of(m, uid):
@@ -1460,6 +1567,7 @@ async def show_sign_menu(update: Update, uid: int, note: str = ""):
         for i, t in enumerate(teams, 1):
             if i not in signed:
                 rows.append([Btn(f"✍️ Отписаться за {t}"[:60], callback_data=f"dosign:{m['id']}:{i}")])
+    rows = rows[:99]  # лимит Telegram на кнопки
     rows.append([Btn("⬅️ Меню", callback_data="menu")])
     text = head + "✍️ <b>Отписаться</b>\n\n" + "\n\n".join(lines)
     if len(rows) > 1:
@@ -1469,7 +1577,7 @@ async def show_sign_menu(update: Update, uid: int, note: str = ""):
 
 async def on_sign_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
+    await safe_answer(q)
     touch(update)
     uid = q.from_user.id
     parts = q.data.split(":")
@@ -1586,7 +1694,7 @@ async def on_review_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     admin = q.from_user
     if not is_admin(admin.id):
-        await q.answer("Только для админов", show_alert=True)
+        await safe_answer(q, "Только для админов", show_alert=True)
         return
     _, act, kind, mid_s, idx_s = q.data.split(":")
     mid, idx = int(mid_s), int(idx_s)
@@ -1594,7 +1702,7 @@ async def on_review_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     key = "v" if kind == "v" else f"s{idx}"
     rev = (m or {}).get("rev", {}).get(key)
     if not m or not rev or rev.get("st") != "pending":
-        await q.answer("Уже обработано или неактуально.", show_alert=True)
+        await safe_answer(q, "Уже обработано или неактуально.", show_alert=True)
         try:
             await q.edit_message_reply_markup(reply_markup=None)
         except BadRequest:
@@ -1613,7 +1721,7 @@ async def on_review_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             if idx not in conf:
                 conf.append(idx)
         save()
-        await q.answer("Принято")
+        await safe_answer(q, "Принято")
         try:
             await q.edit_message_text(f"{base}\n\n✅ Принял: {who_admin}", parse_mode=HTML, reply_markup=None)
         except BadRequest:
@@ -1633,7 +1741,7 @@ async def on_review_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 log.exception("Не удалось запросить VIP-код у игрока %s", uid)
 
     elif act == "r":
-        await q.answer()
+        await safe_answer(q)
         try:
             prompt = await ctx.bot.send_message(
                 q.message.chat_id,
@@ -1653,11 +1761,11 @@ async def on_review_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     elif act == "b":
         if is_admin(uid):
-            await q.answer("Нельзя заблокировать админа", show_alert=True)
+            await safe_answer(q, "Нельзя заблокировать админа", show_alert=True)
             return
         if uid not in db["banned"]:
             db["banned"].append(uid)
-        await q.answer("Заблокирован")
+        await safe_answer(q, "Заблокирован")
         await apply_reject(ctx, m, kind, idx, uid, "", banned=True)
         try:
             await q.edit_message_text(
@@ -1744,31 +1852,31 @@ async def on_host_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     action, mid_s = q.data.split(":")
     m = find_match(int(mid_s))
     if not m:
-        await q.answer("Матч уже неактуален.", show_alert=True)
+        await safe_answer(q, "Матч уже неактуален.", show_alert=True)
         return
     host, guest = m.get("host_uid"), m.get("guest_uid")
     teams = m_teams(m)
 
     if action in ("vc", "ve"):
         if uid != host or m.get("vip"):
-            await q.answer("Сейчас это недоступно.", show_alert=True)
+            await safe_answer(q, "Сейчас это недоступно.", show_alert=True)
             return
         if action == "ve":
             m.pop("vip_draft", None)
             db["await_vip"][str(uid)] = m["id"]
             save()
-            await q.answer()
+            await safe_answer(q)
             await show(update, "Отправьте новый VIP-код сообщением.", None)
             return
         code = m.pop("vip_draft", None)
         if not code:
-            await q.answer("Сначала отправьте VIP-код сообщением.", show_alert=True)
+            await safe_answer(q, "Сначала отправьте VIP-код сообщением.", show_alert=True)
             return
         m["vip"] = code
         db["await_vip"].pop(str(uid), None)
         m["vip_ok"] = True
         save()
-        await q.answer()
+        await safe_answer(q)
         if review_chat():
             m["vip_ok"] = False
             if await post_review(ctx, m, "v", team_of(m, uid) or 1, uid, code):
@@ -1791,16 +1899,16 @@ async def on_host_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     elif action == "hh":
         if uid != host or m.get("swapped") or m.get("vip"):
-            await q.answer("Сейчас это недоступно.", show_alert=True)
+            await safe_answer(q, "Сейчас это недоступно.", show_alert=True)
             return
         if m.get("hand_pending"):
-            await q.answer("Запрос уже отправлен, ждём ответ.", show_alert=True)
+            await safe_answer(q, "Запрос уже отправлен, ждём ответ.", show_alert=True)
             return
         if m.get("hand_tries", 0) >= 2:
-            await q.answer("Попытки передать хост закончились.", show_alert=True)
+            await safe_answer(q, "Попытки передать хост закончились.", show_alert=True)
             return
         if not guest:
-            await q.answer("Соперник ещё не отписался — передать хост пока некому.", show_alert=True)
+            await safe_answer(q, "Соперник ещё не отписался — передать хост пока некому.", show_alert=True)
             return
         my_team = teams[(team_of(m, uid) or 1) - 1]
         try:
@@ -1817,19 +1925,19 @@ async def on_host_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             )
         except Exception:
             log.exception("Не удалось отправить запрос на передачу хоста")
-            await q.answer("Не удалось отправить запрос сопернику.", show_alert=True)
+            await safe_answer(q, "Не удалось отправить запрос сопернику.", show_alert=True)
             return
         m["hand_tries"] = m.get("hand_tries", 0) + 1
         m["hand_pending"] = True
         m.pop("vip_draft", None)
         db["await_vip"].pop(str(uid), None)
         save()
-        await q.answer()
+        await safe_answer(q)
         await show(update, "⏳ Запрос на передачу хоста отправлен сопернику. Ждём ответ.", BACK_KB)
 
     elif action == "hy":
         if uid != guest or not m.get("hand_pending"):
-            await q.answer("Запрос уже неактуален.", show_alert=True)
+            await safe_answer(q, "Запрос уже неактуален.", show_alert=True)
             return
         m["host_uid"], m["guest_uid"] = uid, host
         m["swapped"] = True
@@ -1837,7 +1945,7 @@ async def on_host_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         db["await_vip"].pop(str(host), None)
         db["await_vip"][str(uid)] = m["id"]
         save()
-        await q.answer()
+        await safe_answer(q)
         text, kb = vip_prompt(m, uid, "✅ Вы приняли хост.")
         await show(update, text, kb)
         try:
@@ -1851,12 +1959,12 @@ async def on_host_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     elif action == "hn":
         if uid != guest or not m.get("hand_pending"):
-            await q.answer("Запрос уже неактуален.", show_alert=True)
+            await safe_answer(q, "Запрос уже неактуален.", show_alert=True)
             return
         m["hand_pending"] = False
         db["await_vip"][str(host)] = m["id"]
         save()
-        await q.answer()
+        await safe_answer(q)
         await show(update, "Вы отклонили передачу хоста.", BACK_KB)
         text, kb = vip_prompt(m, host, "❌ Противоположная команда отказалась брать хост.")
         try:
@@ -1873,7 +1981,7 @@ async def check_deadline(ctx: ContextTypes.DEFAULT_TYPE, m: dict, now: datetime)
         return False
     m["closed"] = True
     teams = m_teams(m)
-    signed = m.get("signed", [])
+    signed = taken_slots(m)
     missing = [i for i in range(1, len(teams) + 1) if i not in signed]
     if missing and len(teams) == 2:
         t1, t2 = esc(teams[0]), esc(teams[1])
@@ -1898,47 +2006,66 @@ async def check_deadline(ctx: ContextTypes.DEFAULT_TYPE, m: dict, now: datetime)
     return True
 
 
+async def _tick_match(ctx: ContextTypes.DEFAULT_TYPE, m: dict, now: datetime) -> bool:
+    """Обрабатывает один матч. Возвращает True, если данные изменились."""
+    start = from_iso(m["start"])
+    if now - start > timedelta(days=2):
+        db["matches"].remove(m)
+        return True
+    if m["posted"] is True:
+        return await check_deadline(ctx, m, now)
+    if m["posted"] or now < from_iso(m["publish_at"]):
+        return False
+    if now > start + timedelta(minutes=30):
+        m["posted"] = "skipped"
+        return True
+    try:
+        await post_invite(ctx, m)
+        m["posted"] = True
+    except Exception as e:
+        m["fails"] = m.get("fails", 0) + 1
+        log.exception("Не удалось опубликовать приглашение #%s", m["id"])
+        if m["fails"] >= 3:
+            m["posted"] = "skipped"
+            try:
+                await ctx.bot.send_message(m["by"], f"⚠️ Не удалось опубликовать приглашение для матча #{m['id']}: {e}")
+            except Exception:
+                pass
+    return True
+
+
 async def tick(ctx: ContextTypes.DEFAULT_TYPE):
+    global db, _gist_synced
+    if not _gist_synced:
+        data = await asyncio.to_thread(gist_pull)
+        if data is not None:
+            if data and not db["matches"] and not filled_teams():
+                db = {**copy.deepcopy(DEFAULT_DB), **data}
+                normalize()
+                fit_slots()
+                log.info("Данные из Gist загружены")
+            _gist_synced = True
+            save()
+        return
     now = now_utc()
     changed = False
     for m in list(db["matches"]):
-        start = from_iso(m["start"])
-        if now - start > timedelta(days=2):
-            db["matches"].remove(m)
-            changed = True
-            continue
-        if m["posted"] is True:
-            if await check_deadline(ctx, m, now):
-                changed = True
-            continue
-        if m["posted"] or now < from_iso(m["publish_at"]):
-            continue
-        if now > start + timedelta(minutes=30):
-            m["posted"] = "skipped"
-            changed = True
-            continue
         try:
-            await post_invite(ctx, m)
-            m["posted"] = True
-            changed = True
-        except Exception as e:
-            m["fails"] = m.get("fails", 0) + 1
-            changed = True
-            log.exception("Не удалось опубликовать приглашение #%s", m["id"])
-            if m["fails"] >= 3:
-                m["posted"] = "skipped"
-                try:
-                    await ctx.bot.send_message(
-                        m["by"], f"⚠️ Не удалось опубликовать приглашение для матча #{m['id']}: {e}"
-                    )
-                except Exception:
-                    pass
+            if await _tick_match(ctx, m, now):
+                changed = True
+        except Exception:
+            log.exception("Ошибка при обработке матча #%s", m.get("id"))
     if changed:
         save()
 
 
 async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
     log.error("Ошибка в обработчике", exc_info=ctx.error)
+    try:
+        if isinstance(update, Update) and update.callback_query:
+            await safe_answer(update.callback_query, "⚠️ Что-то пошло не так, попробуйте ещё раз.", show_alert=True)
+    except Exception:
+        pass
 
 
 # ───────────────────────── запуск ─────────────────────────
@@ -1962,8 +2089,11 @@ class _Ping(BaseHTTPRequestHandler):
 
 
 def keepalive():
-    port = int(os.getenv("PORT", "10000"))
-    HTTPServer(("0.0.0.0", port), _Ping).serve_forever()
+    try:
+        port = int(os.getenv("PORT", "10000"))
+        HTTPServer(("0.0.0.0", port), _Ping).serve_forever()
+    except Exception:
+        log.exception("Не удалось запустить keepalive-сервер")
 
 
 async def on_startup(app: Application):
@@ -1983,6 +2113,7 @@ def main():
     if not BOT_TOKEN or not OWNER_ID:
         raise SystemExit("Задайте переменные окружения BOT_TOKEN и OWNER_ID")
     load()
+    threading.Thread(target=_gist_worker, daemon=True).start()
     threading.Thread(target=keepalive, daemon=True).start()
 
     app = Application.builder().token(BOT_TOKEN).post_init(on_startup).build()
