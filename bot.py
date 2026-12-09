@@ -283,6 +283,8 @@ def save():
 # ───────────────────────── утилиты ─────────────────────────
 
 MAX_SLOTS = 40
+VIP_WAIT_MIN = 10  # команда с 🔑 должна прислать VIP-код не позже, чем через столько минут после публикации приглашения
+VIP_GRACE_MIN = 3  # дополнительное время после событий, не зависящих от команды (одобрение отписи, отказ в коде и т.п.)
 
 
 def fit_slots():
@@ -429,6 +431,11 @@ def user_clubs(uid: int) -> set:
     """Клубы (в нижнем регистре), в составе которых числится игрок.
     ЕДИНСТВЕННОЕ место, которое нужно заменить, если состав берётся из @TransferMarketSLSBot."""
     return {t for t, ids in db.get("rosters", {}).items() if uid in ids}
+
+
+def vip_grace(m: dict, minutes: int = VIP_GRACE_MIN):
+    """Даёт хосту ещё немного времени на VIP-код, если задержка возникла не по его вине."""
+    m["vip_grace_until"] = to_iso(now_utc() + timedelta(minutes=minutes))
 
 
 def match_line(m: dict) -> str:
@@ -593,7 +600,8 @@ def help_text(uid: int) -> str:
         "Админы проверяют каждую отпись. Если отпись отклонят, бот пришлёт причину, "
         "и вы сможете отписаться снова.\n\n"
         "<b>3. Приватный сервер 🔑</b>\n"
-        "• Если 🔑 у вашей команды — после одобрения отписи бот попросит VIP-код. Создайте приват, "
+        f"• Если 🔑 у вашей команды — после одобрения отписи бот попросит VIP-код. Его нужно прислать в течение {VIP_WAIT_MIN} минут "
+        "после публикации приглашения, иначе команде засчитают техническое поражение. Создайте приват, "
         "отправьте код сообщением в бот и нажмите «✅ Отправить» — бот перешлёт его сопернику. "
         "Не получается создать сервер? Нажмите «🔁 Передать хост» — запрос уйдёт сопернику (всего 2 попытки).\n"
         "• Если 🔑 у соперника — VIP-код придёт вам от бота в личные сообщения.\n\n"
@@ -1447,7 +1455,7 @@ async def post_invite(ctx: ContextTypes.DEFAULT_TYPE, m: dict):
         parse_mode=HTML,
         reply_markup=invite_kb(fresh, ctx.bot.username),
     )
-    for k in ("vip", "vip_draft", "host_uid", "guest_uid", "vip_sent", "vip_ok", "rev", "swapped", "hand_pending", "hand_tries", "retry_at"):
+    for k in ("vip", "vip_draft", "host_uid", "guest_uid", "vip_sent", "vip_ok", "rev", "swapped", "hand_pending", "hand_tries", "retry_at", "vip_grace_until", "vip_penalized", "score_sent"):
         m.pop(k, None)
     for k in [k for k, v in db["await_vip"].items() if v == m["id"]]:
         db["await_vip"].pop(k, None)
@@ -1503,7 +1511,8 @@ def vip_prompt(m: dict, uid: int, note: str = ""):
     text = (note + "\n\n") if note else ""
     text += (
         "🔑 <b>Нужен VIP-код</b>\n"
-        f"Матч: {match_title(m)}\n\n"
+        f"Матч: {match_title(m)}\n"
+        f"⏱ Код нужно прислать в течение {VIP_WAIT_MIN} минут после публикации приглашения, иначе — техническое поражение.\n\n"
         f"Отправьте сюда сообщением VIP-код — бот перешлёт его игроку «{esc(opp_name)}»."
     )
     if not m.get("guest_uid"):
@@ -1579,6 +1588,7 @@ async def do_sign(uid: int, ctx: ContextTypes.DEFAULT_TYPE, mid: int, idx: int):
             need_vip = True
         else:
             m["guest_uid"] = uid
+            vip_grace(m)
     save()
     await refresh_invite(ctx, m)
     posted = await post_review(ctx, m, "s", idx, uid)
@@ -1759,6 +1769,7 @@ async def apply_reject(ctx, m: dict, kind: str, idx: int, uid: int, reason: str,
         m.pop("vip_ok", None)
         m.get("rev", {}).pop("v", None)
         db["await_vip"][str(uid)] = m["id"]
+        vip_grace(m)
         save()
         text, kb = vip_prompt(m, uid, f"❌ <b>Админ отклонил VIP-код.</b>\nПричина: {esc(reason)}")
     else:
@@ -1820,6 +1831,7 @@ async def on_review_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await deliver_vip(ctx, m)
         elif m.get("host_uid") == uid and idx == m.get("key") and not m.get("vip"):
             # отпись хоста принята — теперь просим VIP-код
+            vip_grace(m)
             db["await_vip"][str(uid)] = m["id"]
             save()
             text, kb = vip_prompt(m, uid, "✅ Админ принял вашу отпись.")
@@ -2017,6 +2029,7 @@ async def on_host_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return
         m["hand_tries"] = m.get("hand_tries", 0) + 1
         m["hand_pending"] = True
+        vip_grace(m)
         m.pop("vip_draft", None)
         db["await_vip"].pop(str(uid), None)
         save()
@@ -2029,6 +2042,7 @@ async def on_host_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return
         m["host_uid"], m["guest_uid"] = uid, host
         m["swapped"] = True
+        vip_grace(m)
         m["hand_pending"] = False
         db["await_vip"].pop(str(host), None)
         db["await_vip"][str(uid)] = m["id"]
@@ -2050,6 +2064,7 @@ async def on_host_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await safe_answer(q, "Запрос уже неактуален.", show_alert=True)
             return
         m["hand_pending"] = False
+        vip_grace(m)
         db["await_vip"][str(host)] = m["id"]
         save()
         await safe_answer(q)
@@ -2059,6 +2074,65 @@ async def on_host_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await ctx.bot.send_message(host, text, reply_markup=kb, parse_mode=HTML)
         except Exception:
             pass
+
+
+async def send_auto_score(ctx: ContextTypes.DEFAULT_TYPE, m: dict, text: str):
+    chat = tech_chat()
+    try:
+        if not chat:
+            raise RuntimeError("не задан TECH_LOSS_CHAT_ID")
+        await ctx.bot.send_message(chat, text, parse_mode=HTML)
+    except Exception as e:
+        log.exception("Не удалось отправить авто-счёт по матчу #%s", m["id"])
+        try:
+            await ctx.bot.send_message(m.get("by") or OWNER_ID, f"⚠️ Не удалось отправить авто-счёт по матчу #{m['id']}: {e}")
+        except Exception:
+            pass
+
+
+async def check_vip_deadline(ctx: ContextTypes.DEFAULT_TYPE, m: dict, now: datetime) -> bool:
+    """Команда с 🔑 отписалась, но не прислала VIP-код за VIP_WAIT_MIN минут с публикации приглашения —
+    ей засчитывается техническое поражение 0:3."""
+    teams = m_teams(m)
+    key = m.get("key", 0)
+    if len(teams) != 2 or key not in (1, 2) or not m.get("msg_id"):
+        return False
+    if m.get("vip") or m.get("vip_penalized") or m.get("score_sent"):
+        return False  # код уже отправлен (в т.ч. лежит на проверке) либо счёт уже выдан
+    host = m.get("host_uid")
+    started = m.get("posted_at") or m.get("publish_at")
+    if not host or not started:
+        return False  # команда с 🔑 не отписалась - это решает дедлайн отписи
+    if taken_slots(m) != {1, 2}:
+        return False  # соперник не отписался: некому передавать код, решает дедлайн отписи
+    idx = team_of(m, host) or key
+    if (m.get("rev", {}).get(f"s{idx}") or {}).get("st") == "pending":
+        return False  # отпись хоста ещё на проверке у админа - бот ещё не просил код
+    due = from_iso(started) + timedelta(minutes=VIP_WAIT_MIN)
+    if m.get("vip_grace_until"):
+        due = max(due, from_iso(m["vip_grace_until"]))
+    if now < due:
+        return False
+    m["vip_penalized"] = True
+    m["score_sent"] = True
+    m["closed"] = True
+    t1, t2 = esc(teams[0]), esc(teams[1])
+    score = f"{t1} 0 - 3 {t2}" if idx == 1 else f"{t1} 3 - 0 {t2}"
+    await send_auto_score(ctx, m, f"{score}\nпричина: не выдан VIP-код.")
+    db["await_vip"].pop(str(host), None)
+    for uid in (host, m.get("guest_uid")):
+        if uid:
+            try:
+                await ctx.bot.send_message(
+                    uid,
+                    f"⏱ Матч {match_title(m)}: команда «{esc(teams[idx - 1])}» не прислала VIP-код за {VIP_WAIT_MIN} минут — "
+                    "засчитано техническое поражение.",
+                    parse_mode=HTML,
+                )
+            except Exception:
+                pass
+    await refresh_invite(ctx, m)
+    return True
 
 
 async def check_deadline(ctx: ContextTypes.DEFAULT_TYPE, m: dict, now: datetime) -> bool:
@@ -2082,17 +2156,8 @@ async def check_deadline(ctx: ContextTypes.DEFAULT_TYPE, m: dict, now: datetime)
             text = f"{t1} 3 - 0 {t2}\nпричина: неотпись."
         else:
             text = f"{t1} 0 - 3 {t2}\nпричина: неотпись."
-        chat = tech_chat()
-        try:
-            if not chat:
-                raise RuntimeError("не задан TECH_LOSS_CHAT_ID")
-            await ctx.bot.send_message(chat, text, parse_mode=HTML)
-        except Exception as e:
-            log.exception("Не удалось отправить авто-счёт по матчу #%s", m["id"])
-            try:
-                await ctx.bot.send_message(m.get("by") or OWNER_ID, f"⚠️ Не удалось отправить авто-счёт по матчу #{m['id']}: {e}")
-            except Exception:
-                pass
+        m["score_sent"] = True
+        await send_auto_score(ctx, m, text)
     await refresh_invite(ctx, m)
     return True
 
@@ -2111,7 +2176,8 @@ async def _tick_match(ctx: ContextTypes.DEFAULT_TYPE, m: dict, now: datetime) ->
         db["matches"].remove(m)
         return True
     if m["posted"] is True:
-        return await check_deadline(ctx, m, now)
+        vip_lost = await check_vip_deadline(ctx, m, now)
+        return await check_deadline(ctx, m, now) or vip_lost
     if m["posted"] or now < from_iso(m["publish_at"]):
         return False
     if now > start + timedelta(minutes=30):
