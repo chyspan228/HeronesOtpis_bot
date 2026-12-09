@@ -2076,6 +2076,26 @@ async def on_host_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             pass
 
 
+def tech_loss_text(teams: list, losers: list) -> str:
+    """Сообщение о техническом поражении. losers - номера проигравших команд (с 1); обе - счёт 3:3."""
+    t1, t2 = esc(teams[0]), esc(teams[1])
+    head = "🔔 ТЕХНИЧЕСКОЕ ПОРАЖЕНИЕ 🔔\n—————————\n"
+    if len(losers) == 2:
+        return (
+            head
+            + f"{t1} — 3:3 ❌ (Техническое-Поражение)\n"
+            + f"{t2} — 3:3 ❌ (Техническое-Поражение)\n\n"
+            + f"Итог: {t1} 3:3 {t2}"
+        )
+    win, lose = (t2, t1) if losers == [1] else (t1, t2)
+    return (
+        head
+        + f"{win} — Победил ✅ (Авто-Победа)\n"
+        + f"{lose} — 0:3 ❌ (Техническое-Поражение)\n\n"
+        + f"Итог: {win} 3:0 {lose}"
+    )
+
+
 async def send_auto_score(ctx: ContextTypes.DEFAULT_TYPE, m: dict, text: str):
     chat = tech_chat()
     try:
@@ -2116,9 +2136,7 @@ async def check_vip_deadline(ctx: ContextTypes.DEFAULT_TYPE, m: dict, now: datet
     m["vip_penalized"] = True
     m["score_sent"] = True
     m["closed"] = True
-    t1, t2 = esc(teams[0]), esc(teams[1])
-    score = f"{t1} 0 - 3 {t2}" if idx == 1 else f"{t1} 3 - 0 {t2}"
-    await send_auto_score(ctx, m, f"{score}\nпричина: не выдан VIP-код.")
+    await send_auto_score(ctx, m, tech_loss_text(teams, [idx]))
     db["await_vip"].pop(str(host), None)
     for uid in (host, m.get("guest_uid")):
         if uid:
@@ -2149,13 +2167,7 @@ async def check_deadline(ctx: ContextTypes.DEFAULT_TYPE, m: dict, now: datetime)
     signed = taken_slots(m)
     missing = [i for i in range(1, len(teams) + 1) if i not in signed]
     if missing and len(teams) == 2:
-        t1, t2 = esc(teams[0]), esc(teams[1])
-        if len(missing) == 2:
-            text = f"{t1} 3 - 3 {t2}"
-        elif missing == [2]:
-            text = f"{t1} 3 - 0 {t2}\nпричина: неотпись."
-        else:
-            text = f"{t1} 0 - 3 {t2}\nпричина: неотпись."
+        text = tech_loss_text(teams, missing)
         m["score_sent"] = True
         await send_auto_score(ctx, m, text)
     await refresh_invite(ctx, m)
