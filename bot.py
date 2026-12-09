@@ -83,7 +83,11 @@ POSTS_CHAT_ID = _parse_chat("POSTS_CHAT_ID")
 REVIEW_CHAT_ID = _parse_chat("REVIEW_CHAT_ID")
 TECH_LOSS_CHAT_ID = _parse_chat("TECH_LOSS_CHAT_ID")
 TZ_NAME = os.getenv("TIMEZONE", "Europe/Moscow")
-TZ = ZoneInfo(TZ_NAME)
+try:
+    TZ = ZoneInfo(TZ_NAME)
+except Exception:  # нет базы tzdata (Windows: pip install tzdata) или неверное имя пояса
+    log.error("Часовой пояс %r недоступен, использую UTC+3", TZ_NAME)
+    TZ = timezone(timedelta(hours=3))
 REPORT_DEFAULT = os.getenv("REPORT_USER", "@HEronesOtpis_bot")  # куда отписываться
 GIST_ID = os.getenv("GIST_ID", "")
 GIST_TOKEN = os.getenv("GIST_TOKEN", "")
@@ -108,6 +112,7 @@ DEFAULT_DB = {
     "rosters": {},  # название команды (lower) -> [telegram id игроков]
     "await_vip": {},  # telegram id (строкой) -> id матча, по которому бот ждёт VIP-код
     "panels": {},  # "chat_id:message_id" -> id админа, открывшего панель в группе (нажимать может только он)
+    "saved_at": 0.0,  # время последнего сохранения: по нему выбирается более свежая копия (Gist / файл)
 }
 db = copy.deepcopy(DEFAULT_DB)
 _lock = threading.Lock()
@@ -118,11 +123,11 @@ _push_cv = threading.Condition()
 _push_payload = None
 
 
-def gist_pull():
+def gist_pull(attempts: int = 3):
     """Данные из Gist. None - ошибка/нет настроек, {} - Gist пуст, иначе словарь данных."""
     if not (GIST_ID and GIST_TOKEN):
         return None
-    for attempt in range(3):
+    for attempt in range(attempts):
         try:
             req = urllib.request.Request(
                 f"https://api.github.com/gists/{GIST_ID}",
@@ -137,8 +142,9 @@ def gist_pull():
             content = files.get("data.json", {}).get("content")
             return json.loads(content) if content else {}
         except Exception:
-            log.exception("Не удалось загрузить данные из Gist (попытка %s/3)", attempt + 1)
-            time.sleep(2)
+            log.exception("Не удалось загрузить данные из Gist (попытка %s/%s)", attempt + 1, attempts)
+            if attempt < attempts - 1:
+                time.sleep(2)
     return None
 
 
@@ -182,35 +188,76 @@ def gist_enqueue(payload: str):
         _push_cv.notify()
 
 
+def _stamp(d) -> float:
+    try:
+        return float((d or {}).get("saved_at") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def normalize():
     """Приводит данные к ожидаемому виду (на случай старого/повреждённого data.json)."""
     for key, default in DEFAULT_DB.items():
-        if not isinstance(db.get(key), type(default)):
+        val = db.get(key)
+        if key == "report_user":  # None или строка (раньше строка сбрасывалась в None при каждом запуске)
+            if val is not None and not isinstance(val, str):
+                db[key] = None
+        elif key == "saved_at":
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                db[key] = 0.0
+        elif isinstance(val, bool) or not isinstance(val, type(default)):
             db[key] = copy.deepcopy(default)
     db["admins"] = [int(x) for x in db["admins"] if str(x).lstrip("-").isdigit()]
     db["banned"] = [int(x) for x in db["banned"] if str(x).lstrip("-").isdigit()]
+    db["teams"] = [str(t) if t else "" for t in db["teams"]]
+    db["users"] = {str(k): v for k, v in db["users"].items() if isinstance(v, dict)}
+    rosters = {}
+    for t, ids in db["rosters"].items():
+        if isinstance(ids, list):
+            rosters[str(t).lower()] = [int(i) for i in ids if str(i).lstrip("-").isdigit()]
+    db["rosters"] = rosters
+    db["matches"] = [m for m in db["matches"] if isinstance(m, dict) and str(m.get("id")).isdigit()]
     for m in db["matches"]:
+        m["id"] = int(m["id"])
         if not isinstance(m.get("signed"), list):
             m["signed"] = []
         if not isinstance(m.get("signers"), dict):
             m["signers"] = {}
         m["signers"] = {str(k): v for k, v in m["signers"].items()}
         m["signed"] = [int(i) for i in m["signed"] if str(i).isdigit()]
+        if "confirmed" in m:
+            conf = m["confirmed"] if isinstance(m["confirmed"], list) else []
+            m["confirmed"] = [int(i) for i in conf if str(i).isdigit()]
+    top = max((m["id"] for m in db["matches"]), default=0)
+    db["next_id"] = max(int(db["next_id"] or 1), top + 1)  # id матчей не должны повторяться
+
+
+def _read_local():
+    if not os.path.exists(DATA_FILE):
+        return None
+    try:
+        with open(DATA_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        log.exception("Не удалось прочитать %s", DATA_FILE)
+        return None
 
 
 def load():
     global db, _gist_synced
-    data = gist_pull()
-    gist_failed = bool(GIST_ID and GIST_TOKEN) and data is None
-    if not data and os.path.exists(DATA_FILE):
-        try:
-            with open(DATA_FILE, encoding="utf-8") as f:
-                data = json.load(f)
-        except Exception:
-            log.exception("Не удалось прочитать %s", DATA_FILE)
-    if gist_failed and not data:
+    gist = gist_pull()
+    gist_failed = bool(GIST_ID and GIST_TOKEN) and gist is None
+    local = _read_local()
+    data = gist if isinstance(gist, dict) and gist else None
+    if local and (not data or _stamp(local) > _stamp(data)):
+        if data:
+            log.warning("Локальный файл свежее Gist - беру локальные данные")
+        data = local
+    if gist_failed:
+        # Gist недоступен: работаем с тем, что есть, но в Gist не пишем, пока его не удастся прочитать
         _gist_synced = False
-        log.error("Gist недоступен и локальных данных нет: запись в Gist отключена, пока данные не загрузятся")
+        log.error("Gist недоступен: запись в Gist отключена, пока данные оттуда не загрузятся")
     db = {**copy.deepcopy(DEFAULT_DB), **(data or {})}
     normalize()
     if len(db.get("teams") or []) > int(db.get("slot_count") or 0):
@@ -220,6 +267,7 @@ def load():
 
 def save():
     with _lock:
+        db["saved_at"] = time.time()
         payload = json.dumps(db, ensure_ascii=False, indent=1)
         try:
             tmp = DATA_FILE + ".tmp"
@@ -265,7 +313,7 @@ def filled_teams() -> list:
 async def safe_answer(q, *args, **kwargs):
     """q.answer(), который не роняет обработчик (старая кнопка, повторный ответ и т.п.)."""
     try:
-        await safe_answer(q, *args, **kwargs)
+        await q.answer(*args, **kwargs)
     except Exception as e:
         log.debug("callback answer: %s", e)
 
@@ -338,12 +386,15 @@ def parse_when(text: str):
         if m:
             dt = now.replace(hour=int(m[1]), minute=int(m[2]), second=0, microsecond=0)
             return dt if dt > now else dt + timedelta(days=1)
-        m = re.fullmatch(r"(\d{1,2})\.(\d{1,2})(?:\.(\d{2,4}))?\s+(\d{1,2})[:.](\d{2})", t)
+        m = re.fullmatch(r"(\d{1,2})\.(\d{1,2})(?:\.(\d{4}|\d{2}))?\s+(\d{1,2})[:.](\d{2})", t)
         if m:
             y = int(m[3]) if m[3] else now.year
             if y < 100:
                 y += 2000
-            return datetime(y, int(m[2]), int(m[1]), int(m[4]), int(m[5]), tzinfo=TZ)
+            dt = datetime(y, int(m[2]), int(m[1]), int(m[4]), int(m[5]), tzinfo=TZ)
+            if not m[3] and dt < now - timedelta(days=60):
+                dt = dt.replace(year=y + 1)  # «05.01» в декабре - это январь следующего года
+            return dt
     except ValueError:
         return None
     return None
@@ -363,7 +414,7 @@ def invite_text(m: dict, bot_username: str) -> str:
     target = db.get("report_user") or REPORT_DEFAULT
     lines = []
     for i, t in enumerate(m_teams(m), 1):
-        key = " 🔑" if m["key"] == i else ""
+        key = " 🔑" if m.get("key") == i else ""
         mark = "✅" if i in confirmed_list(m) else "❌"
         lines.append(f"{esc(t)} - {mark}{key}")
     return (
@@ -388,7 +439,8 @@ def match_line(m: dict) -> str:
     else:
         st = "⏳ ждёт"
     teams = m_teams(m)
-    key_s = f"\n🔑 приват: {esc(teams[m['key'] - 1])}" if 1 <= m["key"] <= len(teams) else ""
+    k = m.get("key") or 0
+    key_s = f"\n🔑 приват: {esc(teams[k - 1])}" if 1 <= k <= len(teams) else ""
     names = " 🆚 ".join(f"<b>{esc(t)}</b>" for t in teams)
     return (
         f"#{m['id']} {names}{key_s}\n"
@@ -638,6 +690,20 @@ async def cmd_chats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("🩺 <b>Проверка чатов</b>\n\n" + report, parse_mode=HTML, reply_markup=CHK_KB)
 
 
+async def show_matches(update: Update):
+    if not db["matches"]:
+        await show(update, "Матчей пока нет.", BACK_KB)
+        return
+    ms = sorted(db["matches"], key=lambda m: m.get("start", ""))
+    text = "📋 <b>Матчи</b>\n\n" + "\n\n".join(match_line(m) for m in ms)
+    rows = [
+        [Btn(f"📣 #{m['id']} сейчас", callback_data=f"pub:{m['id']}"), Btn(f"🗑 #{m['id']}", callback_data=f"del:{m['id']}")]
+        for m in ms
+    ][:98]
+    rows.append([Btn("⬅️ Меню", callback_data="menu")])
+    await show(update, text, InlineKeyboardMarkup(rows))
+
+
 async def on_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     d = q.data
@@ -652,33 +718,34 @@ async def on_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     elif d == "list":
         if not is_admin(uid):
             return
-        if not db["matches"]:
-            await show(update, "Матчей пока нет.", BACK_KB)
-            return
-        ms = sorted(db["matches"], key=lambda m: m["start"])
-        text = "📋 <b>Матчи</b>\n\n" + "\n\n".join(match_line(m) for m in ms)
-        rows = [
-            [Btn(f"📣 #{m['id']} сейчас", callback_data=f"pub:{m['id']}"), Btn(f"🗑 #{m['id']}", callback_data=f"del:{m['id']}")]
-            for m in ms
-        ]
-        rows.append([Btn("⬅️ Меню", callback_data="menu")])
-        await show(update, text, InlineKeyboardMarkup(rows))
+        await show_matches(update)
 
     elif d.startswith("del:"):
         if not is_admin(uid):
             return
         mid = int(d[4:])
-        db["matches"] = [m for m in db["matches"] if m["id"] != mid]
-        save()
-        q.data = "list"
-        await on_cb(update, ctx)
+        m = find_match(mid)
+        if m:
+            db["matches"] = [x for x in db["matches"] if x["id"] != mid]
+            for k in [k for k, v in db["await_vip"].items() if v == mid]:
+                db["await_vip"].pop(k, None)
+            save()
+            if m.get("posted") is True and m.get("msg_id") and not m.get("closed"):
+                try:  # убираем кнопку у уже опубликованного приглашения
+                    await ctx.bot.edit_message_reply_markup(chat_id=m["chat"], message_id=m["msg_id"], reply_markup=None)
+                except Exception:
+                    log.debug("не удалось убрать кнопку у приглашения #%s", mid)
+        await show_matches(update)
 
     elif d.startswith("pub:"):
         if not is_admin(uid):
             return
         mid = int(d[4:])
-        m = next((x for x in db["matches"] if x["id"] == mid), None)
+        m = find_match(mid)
         if not m:
+            return
+        if m.get("posted") is True and m.get("msg_id") and not m.get("closed"):
+            await safe_answer(q, "Приглашение уже опубликовано. Повторная публикация стёрла бы все отписи.", show_alert=True)
             return
         try:
             await post_invite(ctx, m)
@@ -686,9 +753,8 @@ async def on_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             save()
             await safe_answer(q, "Опубликовано ✅", show_alert=True)
         except Exception as e:
-            await safe_answer(q, f"Не удалось: {e}", show_alert=True)
-        q.data = "list"
-        await on_cb(update, ctx)
+            await safe_answer(q, f"Не удалось: {e}"[:190], show_alert=True)
+        await show_matches(update)
 
     elif d == "teams":
         if not is_admin(uid):
@@ -863,6 +929,11 @@ async def slot_name(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     name = update.message.text.strip()[:40]
     if i is None or not name:
         return SL_NAME
+    fit_slots()
+    if i >= len(db["teams"]):
+        ctx.user_data.pop("slot", None)
+        await show_teams(update)
+        return ConversationHandler.END
     if any(t.lower() == name.lower() for j, t in enumerate(db["teams"]) if t and j != i):
         await update.message.reply_text("Такая команда уже есть в другом слоте. Напишите другое название.", reply_markup=CANCEL_KB)
         return SL_NAME
@@ -1367,21 +1438,26 @@ async def post_invite(ctx: ContextTypes.DEFAULT_TYPE, m: dict):
     chat = posts_chat()
     if not chat:
         raise RuntimeError("группа для приглашений не задана")
-    m["closed"] = False
+    # Текст строим по «чистому» состоянию (все ❌), а в сам матч оно записывается только после успешной отправки:
+    # при ошибке отправки старые отписи не теряются, а в новом приглашении не остаётся чужих ✅.
+    fresh = {**m, "closed": False, "signed": [], "confirmed": [], "signers": {}}
     sent = await ctx.bot.send_message(
         chat,
-        invite_text(m, ctx.bot.username),
+        invite_text(fresh, ctx.bot.username),
         parse_mode=HTML,
-        reply_markup=invite_kb(m, ctx.bot.username),
+        reply_markup=invite_kb(fresh, ctx.bot.username),
     )
+    for k in ("vip", "vip_draft", "host_uid", "guest_uid", "vip_sent", "vip_ok", "rev", "swapped", "hand_pending", "hand_tries", "retry_at"):
+        m.pop(k, None)
+    for k in [k for k, v in db["await_vip"].items() if v == m["id"]]:
+        db["await_vip"].pop(k, None)
+    m["closed"] = False
     m["chat"] = sent.chat_id
     m["msg_id"] = sent.message_id
     m["signed"] = []
     m["confirmed"] = []
     m["signers"] = {}
     m["posted_at"] = to_iso(now_utc())
-    for k in ("vip", "vip_draft", "host_uid", "guest_uid", "vip_sent", "vip_ok", "rev", "swapped", "hand_pending", "hand_tries"):
-        m.pop(k, None)
 
 
 async def refresh_invite(ctx: ContextTypes.DEFAULT_TYPE, m: dict):
@@ -1454,10 +1530,6 @@ async def deliver_vip(ctx: ContextTypes.DEFAULT_TYPE, m: dict):
             f"🔑 <b>VIP-код</b> для матча {match_title(m)}:\n\n<code>{esc(code)}</code>",
             parse_mode=HTML,
         )
-        m["vip_sent"] = True
-        save()
-        if host:
-            await ctx.bot.send_message(host, "✅ VIP-код отправлен сопернику.", reply_markup=BACK_KB)
     except Exception:
         log.exception("Не удалось отправить VIP-код по матчу #%s", m["id"])
         if host:
@@ -1467,6 +1539,14 @@ async def deliver_vip(ctx: ContextTypes.DEFAULT_TYPE, m: dict):
                 )
             except Exception:
                 pass
+        return
+    m["vip_sent"] = True
+    save()
+    if host:
+        try:
+            await ctx.bot.send_message(host, "✅ VIP-код отправлен сопернику.", reply_markup=BACK_KB)
+        except Exception:
+            log.debug("не удалось уведомить хоста матча #%s", m["id"])
 
 
 async def do_sign(uid: int, ctx: ContextTypes.DEFAULT_TYPE, mid: int, idx: int):
@@ -1527,14 +1607,14 @@ async def handle_sign(update: Update, ctx: ContextTypes.DEFAULT_TYPE, mid: int):
 
 
 def taken_slots(m: dict) -> set:
-    """Номера команд, за которые РЕАЛЬНО кто-то отписался (есть отписавшийся игрок).
-    Если в signed остался «призрак» без игрока в signers - слот считается свободным и самоисцеляется."""
-    signed = m.setdefault("signed", [])
-    signers = m.get("signers", {})
-    ghosts = [i for i in signed if str(i) not in signers and i not in confirmed_list(m)]
-    for i in ghosts:
-        signed.remove(i)
-    return set(signed)
+    """Номера команд, за которые РЕАЛЬНО кто-то отписался (есть игрок в signers или отпись подтверждена).
+    Список signed выравнивается по этим данным: «призраки» без игрока удаляются, поэтому клуб, за который
+    никто не отписывался, всегда свободен и у него есть кнопка."""
+    signers = m.get("signers") or {}
+    taken = {int(k) for k, v in signers.items() if str(k).isdigit() and v}
+    taken |= {int(i) for i in confirmed_list(m) if str(i).isdigit()}
+    m["signed"] = sorted(taken)
+    return taken
 
 
 def open_invites() -> list:
@@ -1558,18 +1638,26 @@ async def show_sign_menu(update: Update, uid: int, note: str = ""):
     lines, rows = [], []
     for m in items:
         teams = m_teams(m)
-        signed = taken_slots(m)
-        status = "  ".join(f"{esc(t)} {'✅' if i in signed else '⏳'}" for i, t in enumerate(teams, 1))
+        taken = taken_slots(m)
+        conf = set(confirmed_list(m))
+        marks = [("✅" if i in conf else "🕓" if i in taken else "⏳") for i in range(1, len(teams) + 1)]
+        status = "  ".join(f"{esc(t)} {mk}" for t, mk in zip(teams, marks))
         lines.append(f"<b>{match_title(m)}</b>\n{status}")
-        if team_of(m, uid):
-            lines[-1] += "\n(вы уже отписались в этом матче)"
+        mine = team_of(m, uid)
+        if mine:
+            mine_name = esc(teams[mine - 1]) if mine <= len(teams) else "?"
+            lines[-1] += (
+                f"\nВы уже отписались за «{mine_name}». За другую команду этого матча "
+                "должен отписаться другой человек."
+            )
             continue
         for i, t in enumerate(teams, 1):
-            if i not in signed:
+            if i not in taken:
                 rows.append([Btn(f"✍️ Отписаться за {t}"[:60], callback_data=f"dosign:{m['id']}:{i}")])
-    rows = rows[:99]  # лимит Telegram на кнопки
+    rows = rows[:98]  # лимит Telegram на кнопки
     rows.append([Btn("⬅️ Меню", callback_data="menu")])
     text = head + "✍️ <b>Отписаться</b>\n\n" + "\n\n".join(lines)
+    text += "\n\n✅ — отпись принята, 🕓 — ждёт проверки админа, ⏳ — клуб свободен."
     if len(rows) > 1:
         text += "\n\nВыберите команду, за которую отписываетесь. За каждую команду может отписаться только один человек."
     await show(update, text, InlineKeyboardMarkup(rows))
@@ -1709,7 +1797,7 @@ async def on_review_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             pass
         return
     uid = rev["uid"]
-    base = q.message.text_html
+    base = getattr(q.message, "text_html", None) or ""
     who_admin = esc(admin.full_name)
 
     if act == "a":
@@ -1975,9 +2063,12 @@ async def on_host_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def check_deadline(ctx: ContextTypes.DEFAULT_TYPE, m: dict, now: datetime) -> bool:
     """Если время на отпись вышло — закрывает отпись и пишет в канал автоматический счёт."""
-    if m.get("closed") or not m.get("posted_at") or not m.get("msg_id"):
+    if m.get("closed") or not m.get("msg_id"):
         return False
-    if now < from_iso(m["posted_at"]) + timedelta(minutes=int(m.get("wait", 15))):
+    started = m.get("posted_at") or m.get("publish_at")
+    if not started:
+        return False
+    if now < from_iso(started) + timedelta(minutes=int(m.get("wait", 15))):
         return False
     m["closed"] = True
     teams = m_teams(m)
@@ -1999,11 +2090,18 @@ async def check_deadline(ctx: ContextTypes.DEFAULT_TYPE, m: dict, now: datetime)
         except Exception as e:
             log.exception("Не удалось отправить авто-счёт по матчу #%s", m["id"])
             try:
-                await ctx.bot.send_message(m["by"], f"⚠️ Не удалось отправить авто-счёт по матчу #{m['id']}: {e}")
+                await ctx.bot.send_message(m.get("by") or OWNER_ID, f"⚠️ Не удалось отправить авто-счёт по матчу #{m['id']}: {e}")
             except Exception:
                 pass
     await refresh_invite(ctx, m)
     return True
+
+
+async def _notify_creator(ctx: ContextTypes.DEFAULT_TYPE, m: dict, text: str):
+    try:
+        await ctx.bot.send_message(m.get("by") or OWNER_ID, text)
+    except Exception:
+        log.debug("не удалось уведомить создателя матча #%s", m.get("id"))
 
 
 async def _tick_match(ctx: ContextTypes.DEFAULT_TYPE, m: dict, now: datetime) -> bool:
@@ -2018,35 +2116,43 @@ async def _tick_match(ctx: ContextTypes.DEFAULT_TYPE, m: dict, now: datetime) ->
         return False
     if now > start + timedelta(minutes=30):
         m["posted"] = "skipped"
+        if m.get("fails"):
+            await _notify_creator(ctx, m, f"⚠️ Приглашение для матча #{m['id']} так и не удалось опубликовать.")
         return True
+    if m.get("retry_at") and now < from_iso(m["retry_at"]):
+        return False
     try:
         await post_invite(ctx, m)
         m["posted"] = True
+        m.pop("retry_at", None)
     except Exception as e:
+        # повторяем с паузой до тех пор, пока приглашение ещё имеет смысл (раньше сдавались после 3 быстрых попыток)
         m["fails"] = m.get("fails", 0) + 1
+        m["retry_at"] = to_iso(now + timedelta(seconds=min(300, 20 * m["fails"])))
         log.exception("Не удалось опубликовать приглашение #%s", m["id"])
-        if m["fails"] >= 3:
-            m["posted"] = "skipped"
-            try:
-                await ctx.bot.send_message(m["by"], f"⚠️ Не удалось опубликовать приглашение для матча #{m['id']}: {e}")
-            except Exception:
-                pass
+        if m["fails"] == 3:
+            await _notify_creator(
+                ctx, m, f"⚠️ Не удалось опубликовать приглашение для матча #{m['id']}: {e}\nБот продолжает пробовать."
+            )
     return True
 
 
+_last_gist_try = 0.0
+
+
 async def tick(ctx: ContextTypes.DEFAULT_TYPE):
-    global db, _gist_synced
-    if not _gist_synced:
-        data = await asyncio.to_thread(gist_pull)
+    global db, _gist_synced, _last_gist_try
+    if not _gist_synced and time.time() - _last_gist_try > 60:
+        _last_gist_try = time.time()
+        data = await asyncio.to_thread(gist_pull, 1)
         if data is not None:
-            if data and not db["matches"] and not filled_teams():
+            if data and (_stamp(data) > _stamp(db) or (not db["matches"] and not filled_teams())):
                 db = {**copy.deepcopy(DEFAULT_DB), **data}
                 normalize()
                 fit_slots()
                 log.info("Данные из Gist загружены")
             _gist_synced = True
             save()
-        return
     now = now_utc()
     changed = False
     for m in list(db["matches"]):
@@ -2057,6 +2163,11 @@ async def tick(ctx: ContextTypes.DEFAULT_TYPE):
             log.exception("Ошибка при обработке матча #%s", m.get("id"))
     if changed:
         save()
+
+
+async def on_stale(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Кнопка без обработчика (например, диалог сбросился после перезапуска бота)."""
+    await safe_answer(update.callback_query, "Эта кнопка устарела. Нажмите /start, чтобы открыть меню.", show_alert=True)
 
 
 async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2115,6 +2226,8 @@ def main():
     load()
     threading.Thread(target=_gist_worker, daemon=True).start()
     threading.Thread(target=keepalive, daemon=True).start()
+    if GIST_ID and GIST_TOKEN and _gist_synced:
+        save()  # выравниваем Gist с загруженными данными
 
     app = Application.builder().token(BOT_TOKEN).post_init(on_startup).build()
     private = filters.ChatType.PRIVATE
@@ -2204,8 +2317,12 @@ def main():
     app.add_handler(CallbackQueryHandler(on_cb, pattern=r"^(menu|help|chk|list|settings|admins|teams|bans|lunban:\d+|del:\d+|pub:\d+)$"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.GROUPS, on_reason_group))
     app.add_handler(MessageHandler(private_text, on_vip_text))
+    app.add_handler(CallbackQueryHandler(cancel, pattern="^cancel$"))  # «Отмена» после перезапуска, когда диалог уже сброшен
+    app.add_handler(CallbackQueryHandler(on_stale))  # самым последним: ловит все кнопки без обработчика
     app.add_error_handler(on_error)
 
+    if app.job_queue is None:
+        raise SystemExit('Нужен job-queue: pip install "python-telegram-bot[job-queue]"')
     app.job_queue.run_repeating(tick, interval=15, first=5)
     log.info("Бот запущен")
     app.run_polling(drop_pending_updates=True)
