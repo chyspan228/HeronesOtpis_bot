@@ -14,7 +14,8 @@
 - Админы создают матчи (команды, 🔑 кто делает приват, время, за сколько минут публиковать приглашение).
 - Игроки отписываются за команду (один человек на команду), админы проверяют отписи.
 - Игрок команды с 🔑 присылает VIP-код боту, бот пересылает его сопернику; есть «Передать хост».
-- Кнопка «Отправить результат» (для всех): игрок присылает 1-2 скриншота с подписью, бот отправляет их админам.
+- Кнопка «Отправить результат» (для всех): игрок присылает 1-2 скриншота с подписью; в чате результатов появляется
+  карточка «Принять / Отклонить / Бан» (при отклонении админ пишет причину, она уходит игроку).
 - Кнопка «Как пользоваться ботом?» - инструкция для всех пользователей.
 - Не отписались за отведённое время - автоматический счёт 3:0 (или 3:3).
 """
@@ -114,6 +115,8 @@ DEFAULT_DB = {
     "banned": [],
     "rosters": {},  # название команды (lower) -> [telegram id игроков]
     "await_vip": {},  # telegram id (строкой) -> id матча, по которому бот ждёт VIP-код
+    "results": {},  # id результата (строкой) -> {uid, st: pending/ok/rej/ban}: результаты игроков на проверке
+    "next_res": 1,
     "panels": {},  # "chat_id:message_id" -> id админа, открывшего панель в группе (нажимать может только он)
     "saved_at": 0.0,  # время последнего сохранения: по нему выбирается более свежая копия (Gist / файл)
 }
@@ -609,7 +612,7 @@ def help_text(uid: int) -> str:
         "<b>4. Результат матча 📊</b>\n"
         "Нажмите «📊 Отправить результат», пришлите 1–2 скриншота результата и добавьте подпись "
         "(команды и счёт). Подпись можно написать прямо к фото или отдельным сообщением. "
-        "Затем нажмите «✅ Отправить» — результат уйдёт админам.\n\n"
+        "Затем нажмите «✅ Отправить» — результат уйдёт админам на проверку, а ответ придёт вам в личку.\n\n"
         "<b>Важно</b>\n"
         "• Обязательно нажмите /start в этом боте — иначе он не сможет написать вам в личку "
         "(VIP-код, ответ админа).\n"
@@ -623,6 +626,8 @@ def help_text(uid: int) -> str:
             "• «🏷 Команды» — слоты команд для быстрого выбора. «📋 Матчи» — список, публикация сразу, удаление.\n"
             "• Карточки «Принять / Отклонить / Бан» приходят в группу проверки. "
             "При отклонении ответьте реплаем с причиной.\n"
+            "• Результаты игроков приходят в чат результатов с теми же кнопками. В канале причину отклонения "
+            "пишите боту в личку (нужно один раз нажать /start).\n"
             "• «⚙️ Настройки» — чаты и проверка доступа бота к ним (или /chats).\n"
             "• /ban, /unban, /banned, /setuser @username, /addplayer, /delplayer, /roster."
         )
@@ -640,6 +645,41 @@ async def cmd_id(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         + f"\nВаш ID: <code>{update.effective_user.id}</code>",
         parse_mode=HTML,
     )
+
+
+async def cmd_id_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/id, написанное в канале (бот должен быть админом канала): бот отвечает ID канала."""
+    post = update.channel_post
+    if not post:
+        return
+    chat = post.chat
+    try:
+        await ctx.bot.send_message(
+            chat.id,
+            f"ID этого канала: <code>{chat.id}</code>\nНазвание: {esc(chat.title or '')}\n\n"
+            "Впишите ID в переменную Render. Это сообщение и команду /id можно удалить.",
+            parse_mode=HTML,
+        )
+    except Exception:
+        log.exception("Не удалось ответить на /id в канале")
+
+
+async def on_forwarded_id(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Пересланный в личку боту пост из канала/группы: показывает ID источника (для админов)."""
+    msg = update.message
+    if not msg or not is_admin(update.effective_user.id):
+        return
+    origin = getattr(msg, "forward_origin", None)
+    chat = getattr(origin, "chat", None) or getattr(origin, "sender_chat", None)
+    if not chat:
+        return
+    title = esc(chat.title or chat.username or "")
+    await msg.reply_text(
+        f"ID чата: <code>{chat.id}</code>\nТип: {esc(chat.type)}" + (f"\nНазвание: {title}" if title else "")
+        + (f"\nЮзернейм: @{esc(chat.username)}" if chat.username else ""),
+        parse_mode=HTML,
+    )
+    raise ApplicationHandlerStop
 
 
 async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1560,24 +1600,188 @@ async def res_send(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not chat:
         await safe_answer(q, "Приём результатов не настроен.", show_alert=True)
         return RS_WAIT
-    caption = f"📊 <b>Результат матча</b>\nИгрок: {_who_link(uid)}\n\n{esc(st['caption'])}"
     try:
-        if len(st["photos"]) == 1:
-            await ctx.bot.send_photo(chat, st["photos"][0], caption=caption, parse_mode=HTML)
-        else:
-            media = [
-                InputMediaPhoto(fid, caption=caption if i == 0 else None, parse_mode=HTML if i == 0 else None)
-                for i, fid in enumerate(st["photos"][:MAX_RESULT_PHOTOS])
-            ]
-            await ctx.bot.send_media_group(chat, media)
+        first_id = st.get("first_msg")
+        if not first_id:  # при повторной попытке фото второй раз не шлём
+            if len(st["photos"]) == 1:
+                sent = await ctx.bot.send_photo(chat, st["photos"][0])
+                first_id = sent.message_id
+            else:
+                sent = await ctx.bot.send_media_group(
+                    chat, [InputMediaPhoto(fid) for fid in st["photos"][:MAX_RESULT_PHOTOS]]
+                )
+                first_id = sent[0].message_id
+            st["first_msg"] = first_id
+        rid = db.get("next_res", 1)
+        db["next_res"] = rid + 1
+        card = await ctx.bot.send_message(
+            chat,
+            f"📊 <b>Результат #{rid}</b>\nИгрок: {_who_link(uid)}\n\n{esc(st['caption'])}",
+            parse_mode=HTML,
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [Btn("✅ Принять", callback_data=f"rr:a:{rid}"), Btn("❌ Отклонить", callback_data=f"rr:r:{rid}")],
+                    [Btn("🚫 Бан", callback_data=f"rr:b:{rid}")],
+                ]
+            ),
+            reply_parameters=ReplyParameters(message_id=first_id),
+        )
     except Exception:
         log.exception("Не удалось отправить результат игрока %s", uid)
         await safe_answer(q, "Не удалось отправить результат админам. Попробуйте ещё раз позже.", show_alert=True)
         return RS_WAIT
+    results = db.setdefault("results", {})
+    results[str(rid)] = {"uid": uid, "st": "pending", "chat": card.chat_id, "msg_id": card.message_id}
+    while len(results) > 300:
+        results.pop(next(iter(results)))
+    save()
     await safe_answer(q)
     ctx.user_data.pop("res", None)
-    await show(update, "✅ Результат отправлен админам. Спасибо!", main_menu(uid))
+    await show(update, "✅ Результат отправлен админам на проверку. Ответ придёт сюда, в личку.", main_menu(uid))
     return ConversationHandler.END
+
+
+def _result_notify_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[Btn("📊 Отправить результат", callback_data="res")], [Btn("⬅️ Меню", callback_data="menu")]])
+
+
+async def on_result_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Кнопки под карточкой результата: Принять / Отклонить / Бан (нажимать могут только админы бота)."""
+    q = update.callback_query
+    admin = q.from_user
+    if not is_admin(admin.id):
+        await safe_answer(q, "Только для админов", show_alert=True)
+        return
+    _, act, rid = q.data.split(":")
+    r = db.get("results", {}).get(rid)
+    if not r or r.get("st") != "pending":
+        await safe_answer(q, "Уже обработано или неактуально.", show_alert=True)
+        try:
+            await q.edit_message_reply_markup(reply_markup=None)
+        except BadRequest:
+            pass
+        return
+    uid = r["uid"]
+    base = getattr(q.message, "text_html", None) or ""
+    who_admin = esc(admin.full_name)
+
+    if act == "a":
+        r["st"] = "ok"
+        save()
+        await safe_answer(q, "Принято")
+        try:
+            await q.edit_message_text(f"{base}\n\n✅ Принял: {who_admin}", parse_mode=HTML, reply_markup=None)
+        except BadRequest:
+            pass
+        try:
+            await ctx.bot.send_message(uid, f"✅ <b>Ваш результат #{rid} принят админом.</b>", parse_mode=HTML, reply_markup=BACK_KB)
+        except Exception:
+            log.debug("не удалось уведомить игрока %s о принятом результате", uid)
+
+    elif act == "r":
+        info = {
+            "kind": "res", "rid": rid, "uid": uid,
+            "chat": q.message.chat_id, "msg_id": q.message.message_id,
+            "prompt_id": None, "text": base,
+        }
+        if q.message.chat.type == "channel":
+            # в канале админ не может ответить реплаем как пользователь - просим причину в личке
+            try:
+                await ctx.bot.send_message(
+                    admin.id,
+                    f"✍️ Напишите <b>причину отклонения</b> результата #{rid} игрока {_who_link(uid)} — "
+                    "следующее ваше сообщение я передам игроку.",
+                    parse_mode=HTML,
+                    reply_markup=InlineKeyboardMarkup([[Btn("✖️ Отмена", callback_data="rrcancel")]]),
+                )
+            except Exception:
+                await safe_answer(
+                    q, "Не могу написать вам в личку. Откройте бота, нажмите /start и повторите.", show_alert=True
+                )
+                return
+            await safe_answer(q, "Напишите причину мне в личку — я передам её игроку.", show_alert=True)
+        else:
+            await safe_answer(q)
+            try:
+                prompt = await ctx.bot.send_message(
+                    q.message.chat_id,
+                    f'✍️ <a href="tg://user?id={admin.id}">{who_admin}</a>, ответьте <b>реплаем на это сообщение</b> '
+                    "причиной отклонения — я передам её игроку.\n(Можно также написать причину мне в личку.)",
+                    parse_mode=HTML,
+                    reply_parameters=ReplyParameters(message_id=q.message.message_id),
+                )
+            except Exception:
+                log.exception("Не удалось запросить причину")
+                return
+            info["prompt_id"] = prompt.message_id
+        ctx.bot_data.setdefault("reasons", {})[admin.id] = info
+
+    elif act == "b":
+        if is_admin(uid):
+            await safe_answer(q, "Нельзя заблокировать админа", show_alert=True)
+            return
+        if uid not in db["banned"]:
+            db["banned"].append(uid)
+        r["st"] = "ban"
+        save()
+        await safe_answer(q, "Заблокирован")
+        try:
+            await q.edit_message_text(
+                f"{base}\n\n🚫 Заблокировал: {who_admin}",
+                parse_mode=HTML,
+                reply_markup=InlineKeyboardMarkup([[Btn("✅ Разблокировать", callback_data=f"unban:{uid}")]]),
+            )
+        except BadRequest:
+            pass
+        try:
+            await ctx.bot.send_message(uid, "🚫 Вы заблокированы админом.")
+        except Exception:
+            pass
+
+
+async def on_reason_cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    ctx.bot_data.get("reasons", {}).pop(q.from_user.id, None)
+    await safe_answer(q, "Отменено")
+    try:
+        await q.edit_message_text("Отменено. Карточка результата осталась в чате — можно нажать кнопку ещё раз.")
+    except BadRequest:
+        pass
+
+
+async def finish_result_reject(update: Update, ctx: ContextTypes.DEFAULT_TYPE, info: dict, reason: str):
+    admin = update.effective_user
+    rid = info["rid"]
+    r = db.get("results", {}).get(rid)
+    if not r or r.get("st") != "pending" or r.get("uid") != info["uid"]:
+        await update.message.reply_text("Это уже обработано другим админом или неактуально.")
+        return
+    r["st"] = "rej"
+    save()
+    delivered = True
+    try:
+        await ctx.bot.send_message(
+            info["uid"],
+            f"❌ <b>Админ отклонил ваш результат #{rid}.</b>\nПричина: {esc(reason)}\n\nМожете отправить результат заново.",
+            parse_mode=HTML,
+            reply_markup=_result_notify_kb(),
+        )
+    except Exception:
+        log.exception("Не удалось написать игроку %s", info["uid"])
+        delivered = False
+    try:
+        await ctx.bot.edit_message_text(
+            f"{info['text']}\n\n❌ Отклонил: {esc(admin.full_name)}\nПричина: {esc(reason)}",
+            chat_id=info["chat"],
+            message_id=info["msg_id"],
+            parse_mode=HTML,
+            reply_markup=None,
+        )
+    except BadRequest:
+        pass
+    await update.message.reply_text(
+        "✅ Причина отправлена игроку." if delivered else "⚠️ Отклонено, но игрок не получил сообщение (не запускал бота?)."
+    )
 
 
 # ───────────────────────── публикация приглашений ─────────────────────────
@@ -2029,6 +2233,9 @@ async def finish_reject(update: Update, ctx: ContextTypes.DEFAULT_TYPE, reason: 
     if not info:
         return
     reason = reason.strip()[:500]
+    if info.get("kind") == "res":
+        await finish_result_reject(update, ctx, info, reason)
+        return
     m = find_match(info["mid"])
     key = "v" if info["kind"] == "v" else f"s{info['idx']}"
     rev = (m or {}).get("rev", {}).get(key)
@@ -2491,6 +2698,8 @@ def main():
     app.add_handler(CommandHandler(["start", "menu"], cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("id", cmd_id))
+    app.add_handler(MessageHandler(filters.UpdateType.CHANNEL_POST & filters.Regex(r"^/id(@\w+)?\s*$"), cmd_id_channel))
+    app.add_handler(MessageHandler(private & filters.FORWARDED, on_forwarded_id), group=-1)
     app.add_handler(CommandHandler("chats", cmd_chats))
     app.add_handler(CommandHandler("addadmin", cmd_addadmin))
     app.add_handler(CommandHandler("deladmin", cmd_deladmin))
@@ -2505,6 +2714,8 @@ def main():
     app.add_handler(CallbackQueryHandler(on_sign_cb, pattern=r"^(signmenu|dosign:\d+(:\d+)?)$"))
     app.add_handler(CallbackQueryHandler(on_host_cb, pattern=r"^(hh|hy|hn|vc|ve):\d+$"))
     app.add_handler(CallbackQueryHandler(on_review_cb, pattern=r"^rv:[arb]:[sv]:\d+:\d+$"))
+    app.add_handler(CallbackQueryHandler(on_result_cb, pattern=r"^rr:[arb]:\d+$"))
+    app.add_handler(CallbackQueryHandler(on_reason_cancel, pattern="^rrcancel$"))
     app.add_handler(CallbackQueryHandler(on_ban_cb, pattern=r"^(ban|unban):\d+$"))
     app.add_handler(CallbackQueryHandler(on_cb, pattern=r"^(menu|help|chk|list|settings|admins|teams|bans|lunban:\d+|del:\d+|pub:\d+)$"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.GROUPS, on_reason_group))
