@@ -520,6 +520,9 @@ async def show(update: Update, text: str, kb=None):
         plain = html.unescape(re.sub(r"<[^>]+>", "", text))
         for kwargs in ({"parse_mode": HTML}, {}):
             try:
+                if not q.message:  # сообщение с кнопкой недоступно - пишем в личку игроку
+                    await q.get_bot().send_message(q.from_user.id, text if kwargs else plain, reply_markup=kb, **kwargs)
+                    return
                 await q.message.reply_text(text if kwargs else plain, reply_markup=kb, **kwargs)
                 return
             except Exception:
@@ -608,7 +611,9 @@ def help_text(uid: int) -> str:
         "• Если 🔑 у вашей команды — после одобрения отписи бот попросит VIP-код. Создайте приват, "
         "отправьте код сообщением в бот и нажмите «✅ Отправить» — бот перешлёт его сопернику. "
         "Не получается создать сервер? Нажмите «🔁 Передать хост» — запрос уйдёт сопернику (всего 2 попытки).\n"
-        "• Если 🔑 у соперника — VIP-код придёт вам от бота в личные сообщения.\n\n"
+        "• Если 🔑 у соперника — VIP-код придёт вам от бота в личные сообщения. Под кодом две кнопки: "
+        "«🔁 Сменить VIP-код» — вы создаёте свой сервер и присылаете свой код (он уйдёт сопернику после проверки админами), "
+        "«❌ Неправильный VIP-код» — жалоба админам; если её примут, соперник пришлёт код заново.\n\n"
         "<b>4. Результат матча 📊</b>\n"
         "Нажмите «📊 Отправить результат», пришлите 1–2 скриншота результата и добавьте подпись "
         "(команды и счёт). Подпись можно написать прямо к фото или отдельным сообщением. "
@@ -626,6 +631,8 @@ def help_text(uid: int) -> str:
             "• «🏷 Команды» — слоты команд для быстрого выбора. «📋 Матчи» — список, публикация сразу, удаление.\n"
             "• Карточки «Принять / Отклонить / Бан» приходят в группу проверки. "
             "При отклонении ответьте реплаем с причиной.\n"
+            "• Новый VIP-код и жалобы на неправильный VIP-код тоже приходят карточками с кнопками. "
+            "«Принять» на жалобе — хост должен прислать код заново.\n"
             "• Результаты игроков приходят в чат результатов с теми же кнопками. В канале причину отклонения "
             "пишите боту в личку (нужно один раз нажать /start).\n"
             "• «⚙️ Настройки» — чаты и проверка доступа бота к ним (или /chats).\n"
@@ -667,8 +674,8 @@ async def cmd_id_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def on_forwarded_id(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """Пересланный в личку боту пост из канала/группы: показывает ID источника (для админов)."""
     msg = update.message
-    if not msg or not is_admin(update.effective_user.id):
-        return
+    if not msg or not is_admin(update.effective_user.id) or res_active(ctx):
+        return  # во время отправки результата пересланные скриншоты не трогаем
     origin = getattr(msg, "forward_origin", None)
     chat = getattr(origin, "chat", None) or getattr(origin, "sender_chat", None)
     if not chat:
@@ -1480,13 +1487,24 @@ async def cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 # ───────────────────────── результаты матчей ─────────────────────────
 
-RS_WAIT = 23
 MAX_RESULT_PHOTOS = 2
 RES_CAPTION_MAX = 500
+RES_TTL = 30 * 60  # диалог отправки результата «протухает», чтобы не перехватывать сообщения позже
 
 
 def _res_new() -> dict:
-    return {"photos": [], "caption": ""}
+    return {"photos": [], "caption": "", "ts": time.time()}
+
+
+def res_active(ctx: ContextTypes.DEFAULT_TYPE):
+    """Текущий диалог отправки результата (или None, если не начат / устарел)."""
+    st = ctx.user_data.get("res")
+    if not isinstance(st, dict):
+        return None
+    if time.time() - st.get("ts", 0) > RES_TTL:
+        ctx.user_data.pop("res", None)
+        return None
+    return st
 
 
 def res_text(st: dict, note: str = "") -> str:
@@ -1521,85 +1539,89 @@ async def res_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     uid = q.from_user.id
     if not q.message or q.message.chat.type != "private":
         await safe_answer(q, "Откройте бота в личных сообщениях, чтобы отправить результат.", show_alert=True)
-        return ConversationHandler.END
+        return
     await safe_answer(q)
     touch(update)
     if is_banned(uid):
         await show(update, "🚫 Вы заблокированы и не можете отправлять результаты.", BACK_KB)
-        return ConversationHandler.END
+        return
     if not results_chat():
         await show(update, "Приём результатов пока не настроен. Обратитесь к админу.", BACK_KB)
-        return ConversationHandler.END
-    ctx.user_data["res"] = _res_new()
-    await show(update, res_text(ctx.user_data["res"]), res_kb(ctx.user_data["res"]))
-    return RS_WAIT
-
-
-def _res_state(ctx: ContextTypes.DEFAULT_TYPE) -> dict:
-    st = ctx.user_data.get("res")
-    if not isinstance(st, dict):
-        st = ctx.user_data["res"] = _res_new()
-    return st
+        return
+    st = ctx.user_data["res"] = _res_new()
+    await show(update, res_text(st), res_kb(st))
 
 
 async def res_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     msg = update.message
-    st = _res_state(ctx)
+    st = res_active(ctx)
+    if not st:
+        await msg.reply_text(
+            "Чтобы отправить результат, нажмите «📊 Отправить результат» в меню, а затем пришлите скриншот.",
+            reply_markup=BACK_KB,
+        )
+        return
+    if is_banned(update.effective_user.id):
+        return
+    st["ts"] = time.time()
     if len(st["photos"]) >= MAX_RESULT_PHOTOS:
         await msg.reply_text(
             f"Можно прикрепить не больше {MAX_RESULT_PHOTOS} скриншотов. Нажмите «✅ Отправить» "
             "или «🗑 Начать заново».",
             reply_markup=res_kb(st),
         )
-        return RS_WAIT
+        return
     st["photos"].append(msg.photo[-1].file_id)
     if msg.caption and msg.caption.strip():
         st["caption"] = msg.caption.strip()[:RES_CAPTION_MAX]
     await msg.reply_text(res_text(st), parse_mode=HTML, reply_markup=res_kb(st))
-    return RS_WAIT
 
 
 async def res_caption(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    st = _res_state(ctx)
+    st = res_active(ctx)
     text = (update.message.text or "").strip()
-    if not text:
-        return RS_WAIT
+    if not st or not text:
+        return
+    st["ts"] = time.time()
     st["caption"] = text[:RES_CAPTION_MAX]
     await update.message.reply_text(res_text(st), parse_mode=HTML, reply_markup=res_kb(st))
-    return RS_WAIT
 
 
 async def res_other(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    st = res_active(ctx)
+    if not st:
+        return
     await update.message.reply_text(
-        "Пришлите результат именно как фото (скриншот), а не файлом.", reply_markup=res_kb(_res_state(ctx))
+        "Пришлите результат именно как фото (скриншот), а не файлом.", reply_markup=res_kb(st)
     )
-    return RS_WAIT
 
 
 async def res_clear(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await safe_answer(update.callback_query)
-    ctx.user_data["res"] = _res_new()
-    await show(update, res_text(ctx.user_data["res"], "Начнём заново."), res_kb(ctx.user_data["res"]))
-    return RS_WAIT
+    st = ctx.user_data["res"] = _res_new()
+    await show(update, res_text(st, "Начнём заново."), res_kb(st))
 
 
 async def res_send(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     uid = q.from_user.id
-    st = _res_state(ctx)
+    st = res_active(ctx)
+    if not st:
+        await safe_answer(q, "Диалог устарел. Нажмите «📊 Отправить результат» и пришлите скриншот заново.", show_alert=True)
+        return
     if is_banned(uid):
         await safe_answer(q, "Вы заблокированы.", show_alert=True)
-        return ConversationHandler.END
+        return
     if not st["photos"]:
         await safe_answer(q, "Сначала пришлите хотя бы один скриншот.", show_alert=True)
-        return RS_WAIT
+        return
     if not st["caption"]:
         await safe_answer(q, "Добавьте подпись — отправьте её текстом.", show_alert=True)
-        return RS_WAIT
+        return
     chat = results_chat()
     if not chat:
         await safe_answer(q, "Приём результатов не настроен.", show_alert=True)
-        return RS_WAIT
+        return
     try:
         first_id = st.get("first_msg")
         if not first_id:  # при повторной попытке фото второй раз не шлём
@@ -1629,7 +1651,7 @@ async def res_send(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     except Exception:
         log.exception("Не удалось отправить результат игрока %s", uid)
         await safe_answer(q, "Не удалось отправить результат админам. Попробуйте ещё раз позже.", show_alert=True)
-        return RS_WAIT
+        return
     results = db.setdefault("results", {})
     results[str(rid)] = {"uid": uid, "st": "pending", "chat": card.chat_id, "msg_id": card.message_id}
     while len(results) > 300:
@@ -1638,7 +1660,6 @@ async def res_send(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await safe_answer(q)
     ctx.user_data.pop("res", None)
     await show(update, "✅ Результат отправлен админам на проверку. Ответ придёт сюда, в личку.", main_menu(uid))
-    return ConversationHandler.END
 
 
 def _result_notify_kb() -> InlineKeyboardMarkup:
@@ -1684,37 +1705,7 @@ async def on_result_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             "chat": q.message.chat_id, "msg_id": q.message.message_id,
             "prompt_id": None, "text": base,
         }
-        if q.message.chat.type == "channel":
-            # в канале админ не может ответить реплаем как пользователь - просим причину в личке
-            try:
-                await ctx.bot.send_message(
-                    admin.id,
-                    f"✍️ Напишите <b>причину отклонения</b> результата #{rid} игрока {_who_link(uid)} — "
-                    "следующее ваше сообщение я передам игроку.",
-                    parse_mode=HTML,
-                    reply_markup=InlineKeyboardMarkup([[Btn("✖️ Отмена", callback_data="rrcancel")]]),
-                )
-            except Exception:
-                await safe_answer(
-                    q, "Не могу написать вам в личку. Откройте бота, нажмите /start и повторите.", show_alert=True
-                )
-                return
-            await safe_answer(q, "Напишите причину мне в личку — я передам её игроку.", show_alert=True)
-        else:
-            await safe_answer(q)
-            try:
-                prompt = await ctx.bot.send_message(
-                    q.message.chat_id,
-                    f'✍️ <a href="tg://user?id={admin.id}">{who_admin}</a>, ответьте <b>реплаем на это сообщение</b> '
-                    "причиной отклонения — я передам её игроку.\n(Можно также написать причину мне в личку.)",
-                    parse_mode=HTML,
-                    reply_parameters=ReplyParameters(message_id=q.message.message_id),
-                )
-            except Exception:
-                log.exception("Не удалось запросить причину")
-                return
-            info["prompt_id"] = prompt.message_id
-        ctx.bot_data.setdefault("reasons", {})[admin.id] = info
+        await ask_reject_reason(ctx, q, admin, info, f"результата #{rid} игрока {_who_link(uid)}")
 
     elif act == "b":
         if is_admin(uid):
@@ -1769,6 +1760,294 @@ async def finish_result_reject(update: Update, ctx: ContextTypes.DEFAULT_TYPE, i
     except Exception:
         log.exception("Не удалось написать игроку %s", info["uid"])
         delivered = False
+    try:
+        await ctx.bot.edit_message_text(
+            f"{info['text']}\n\n❌ Отклонил: {esc(admin.full_name)}\nПричина: {esc(reason)}",
+            chat_id=info["chat"],
+            message_id=info["msg_id"],
+            parse_mode=HTML,
+            reply_markup=None,
+        )
+    except BadRequest:
+        pass
+    await update.message.reply_text(
+        "✅ Причина отправлена игроку." if delivered else "⚠️ Отклонено, но игрок не получил сообщение (не запускал бота?)."
+    )
+
+
+REASON_TTL = 15 * 60  # запрос причины отклонения «протухает», чтобы не перехватить чужое сообщение админа
+
+
+def reason_info(ctx, uid: int):
+    """Актуальный запрос причины отклонения у админа (или None)."""
+    reasons = ctx.bot_data.get("reasons", {})
+    info = reasons.get(uid)
+    if info and time.time() - info.get("ts", 0) > REASON_TTL:
+        reasons.pop(uid, None)
+        return None
+    return info
+
+
+async def ask_reject_reason(ctx, q, admin, info: dict, subject: str):
+    """Просит админа написать причину отклонения. В канале - в личке (там нельзя ответить реплаем), в группе - реплаем."""
+    who_admin = esc(admin.full_name)
+    if q.message.chat.type == "channel":
+        try:
+            await ctx.bot.send_message(
+                admin.id,
+                f"✍️ Напишите <b>причину отклонения</b> {subject} — следующее ваше сообщение я передам игроку.",
+                parse_mode=HTML,
+                reply_markup=InlineKeyboardMarkup([[Btn("✖️ Отмена", callback_data="rrcancel")]]),
+            )
+        except Exception:
+            await safe_answer(q, "Не могу написать вам в личку. Откройте бота, нажмите /start и повторите.", show_alert=True)
+            return
+        await safe_answer(q, "Напишите причину мне в личку — я передам её игроку.", show_alert=True)
+    else:
+        await safe_answer(q)
+        try:
+            prompt = await ctx.bot.send_message(
+                q.message.chat_id,
+                f'✍️ <a href="tg://user?id={admin.id}">{who_admin}</a>, ответьте <b>реплаем на это сообщение</b> '
+                "причиной отклонения — я передам её игроку.\n(Можно также написать причину мне в личку.)",
+                parse_mode=HTML,
+                reply_parameters=ReplyParameters(message_id=q.message.message_id),
+            )
+        except Exception:
+            log.exception("Не удалось запросить причину")
+            return
+        info["prompt_id"] = prompt.message_id
+    info["ts"] = time.time()
+    ctx.bot_data.setdefault("reasons", {})[admin.id] = info
+
+
+# ───────────────────────── смена и жалоба на VIP-код ─────────────────────────
+
+
+def _reset_vip(m: dict):
+    """Сбрасывает текущий VIP-код матча (хост должен прислать новый)."""
+    for k in ("vip", "vip_draft", "vip_ok", "vip_sent"):
+        m.pop(k, None)
+    m.get("rev", {}).pop("v", None)
+
+
+async def request_host_resend(ctx, m: dict, note: str):
+    """Хост должен прислать VIP-код заново (после подтверждённой жалобы)."""
+    host = m.get("host_uid")
+    _reset_vip(m)
+    if host:
+        db["await_vip"][str(host)] = m["id"]
+    save()
+    if host:
+        text, kb = vip_prompt(m, host, note)
+        try:
+            await ctx.bot.send_message(host, text, parse_mode=HTML, reply_markup=kb)
+        except Exception:
+            log.exception("Не удалось запросить повторный VIP-код у игрока %s", host)
+
+
+async def on_vipfix_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Кнопки под полученным VIP-кодом: vs - сменить VIP-код, vw - неправильный VIP-код."""
+    q = update.callback_query
+    uid = q.from_user.id
+    ctx.user_data.pop("res", None)
+    action, mid_s = q.data.split(":")
+    m = find_match(int(mid_s))
+    if not m:
+        await safe_answer(q, "Матч уже неактуален.", show_alert=True)
+        return
+    if is_banned(uid):
+        await safe_answer(q, "Вы заблокированы.", show_alert=True)
+        return
+    host, guest = m.get("host_uid"), m.get("guest_uid")
+    base = getattr(q.message, "text_html", None) or ""
+    if uid != guest or not m.get("vip_sent") or not m.get("vip"):
+        await safe_answer(q, "Эта кнопка уже неактуальна.", show_alert=True)
+        try:
+            await q.edit_message_reply_markup(reply_markup=None)
+        except BadRequest:
+            pass
+        return
+    if (m.get("rev", {}).get("w") or {}).get("st") == "pending":
+        await safe_answer(q, "Жалоба уже на проверке у админов. Ждите решения.", show_alert=True)
+        return
+    teams = m_teams(m)
+    my_idx = team_of(m, uid) or 1
+
+    if action == "vs":
+        # получатель сам становится хостом: присылает свой код, он идёт через админов к сопернику
+        _reset_vip(m)
+        m["host_uid"], m["guest_uid"] = uid, host
+        m["swapped"] = True
+        m["hand_pending"] = False
+        if host:
+            db["await_vip"].pop(str(host), None)
+        db["await_vip"][str(uid)] = m["id"]
+        save()
+        await safe_answer(q)
+        text, kb = vip_prompt(
+            m,
+            uid,
+            "🔁 <b>Вы запросили смену VIP-кода.</b>\nСоздайте свой приватный сервер и пришлите код: "
+            "он пройдёт проверку админов и уйдёт сопернику.",
+        )
+        await show(update, text, kb)
+        if host:
+            try:
+                await ctx.bot.send_message(
+                    host,
+                    f"🔁 Игрок команды «{esc(teams[my_idx - 1])}» запросил смену VIP-кода и пришлёт свой код через бота. "
+                    "Прежний код больше не нужен — новый придёт вам после проверки админами.",
+                    reply_markup=BACK_KB,
+                )
+            except Exception:
+                pass
+        return
+
+    # vw - неправильный VIP-код
+    code = m["vip"]
+    chat = review_chat()
+    if not chat:
+        # нет группы админов - принимаем жалобу сразу
+        await safe_answer(q)
+        await show(update, base + "\n\n⚠️ Вы сообщили, что код неправильный. Соперник пришлёт новый.", BACK_KB)
+        await request_host_resend(ctx, m, "⚠️ Соперник сообщил, что VIP-код неправильный. Пришлите код ещё раз.")
+        return
+    host_club = esc(teams[(3 - my_idx) - 1])
+    kb = InlineKeyboardMarkup(
+        [
+            [Btn("✅ Принять", callback_data=f"rw:a:{m['id']}"), Btn("❌ Отклонить", callback_data=f"rw:r:{m['id']}")],
+            [Btn("🚫 Бан", callback_data=f"rw:b:{m['id']}")],
+        ]
+    )
+    m.setdefault("rev", {})["w"] = {"st": "pending", "uid": uid, "code": code}
+    save()
+    try:
+        await ctx.bot.send_message(
+            chat,
+            "⚠️ <b>Неправильный VIP-код</b>\n\n"
+            f"Матч: {match_title(m)}\nЖалуется (клуб): <b>{esc(teams[my_idx - 1])}</b>\nИгрок: {_who_link(uid)}\n"
+            f"Хост (клуб): <b>{host_club}</b>\n\nКод: <code>{esc(code)}</code>\n\n"
+            "«Принять» — код действительно неправильный, хост пришлёт новый.",
+            parse_mode=HTML,
+            reply_markup=kb,
+        )
+    except Exception:
+        log.exception("Не удалось отправить жалобу на VIP-код по матчу #%s", m["id"])
+        m["rev"].pop("w", None)
+        save()
+        await safe_answer(q, "Не удалось отправить жалобу админам. Попробуйте позже.", show_alert=True)
+        return
+    await safe_answer(q)
+    await show(update, base + "\n\n⏳ Жалоба на неправильный код отправлена админам. Ждите решения.", BACK_KB)
+
+
+async def on_wrong_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Карточка жалобы на VIP-код: Принять / Отклонить / Бан (бан получает автор жалобы)."""
+    q = update.callback_query
+    admin = q.from_user
+    if not is_admin(admin.id):
+        await safe_answer(q, "Только для админов", show_alert=True)
+        return
+    _, act, mid_s = q.data.split(":")
+    m = find_match(int(mid_s))
+    rev = (m or {}).get("rev", {}).get("w")
+    if not m or not rev or rev.get("st") != "pending":
+        await safe_answer(q, "Уже обработано или неактуально.", show_alert=True)
+        try:
+            await q.edit_message_reply_markup(reply_markup=None)
+        except BadRequest:
+            pass
+        return
+    uid = rev["uid"]
+    base = getattr(q.message, "text_html", None) or ""
+    who_admin = esc(admin.full_name)
+
+    if act == "a":
+        if m.get("vip") != rev.get("code"):
+            m["rev"].pop("w", None)
+            save()
+            await safe_answer(q, "VIP-код уже изменился, жалоба неактуальна.", show_alert=True)
+            try:
+                await q.edit_message_reply_markup(reply_markup=None)
+            except BadRequest:
+                pass
+            return
+        m["rev"].pop("w", None)
+        await safe_answer(q, "Принято")
+        try:
+            await q.edit_message_text(
+                f"{base}\n\n✅ Принял: {who_admin}\nХост пришлёт код заново.", parse_mode=HTML, reply_markup=None
+            )
+        except BadRequest:
+            pass
+        await request_host_resend(
+            ctx, m, "⚠️ Соперник сообщил, что VIP-код неправильный, админ это подтвердил. Пришлите VIP-код ещё раз."
+        )
+        try:
+            await ctx.bot.send_message(
+                uid,
+                "✅ <b>Админ принял вашу жалобу.</b> Соперник пришлёт новый VIP-код — он придёт вам после проверки админами.",
+                parse_mode=HTML,
+                reply_markup=BACK_KB,
+            )
+        except Exception:
+            log.debug("не удалось уведомить игрока %s о принятой жалобе", uid)
+
+    elif act == "r":
+        info = {
+            "kind": "w", "mid": m["id"], "idx": 0, "uid": uid,
+            "chat": q.message.chat_id, "msg_id": q.message.message_id,
+            "prompt_id": None, "text": base,
+        }
+        await ask_reject_reason(ctx, q, admin, info, f"жалобы на VIP-код от игрока {_who_link(uid)}")
+
+    elif act == "b":
+        if is_admin(uid):
+            await safe_answer(q, "Нельзя заблокировать админа", show_alert=True)
+            return
+        if uid not in db["banned"]:
+            db["banned"].append(uid)
+        m["rev"].pop("w", None)
+        save()
+        await safe_answer(q, "Заблокирован")
+        try:
+            await q.edit_message_text(
+                f"{base}\n\n🚫 Заблокировал: {who_admin}",
+                parse_mode=HTML,
+                reply_markup=InlineKeyboardMarkup([[Btn("✅ Разблокировать", callback_data=f"unban:{uid}")]]),
+            )
+        except BadRequest:
+            pass
+        try:
+            await ctx.bot.send_message(uid, "🚫 Вы заблокированы админом.")
+        except Exception:
+            pass
+
+
+async def finish_wrong_reject(update: Update, ctx: ContextTypes.DEFAULT_TYPE, info: dict, reason: str):
+    """Админ прислал причину отклонения жалобы на VIP-код."""
+    admin = update.effective_user
+    m = find_match(info["mid"])
+    rev = (m or {}).get("rev", {}).get("w")
+    if not m or not rev or rev.get("st") != "pending" or rev.get("uid") != info["uid"]:
+        await update.message.reply_text("Это уже обработано другим админом или неактуально.")
+        return
+    m["rev"].pop("w", None)
+    save()
+    delivered = True
+    try:
+        await ctx.bot.send_message(
+            info["uid"],
+            f"❌ <b>Админ отклонил вашу жалобу на VIP-код.</b>\nПричина: {esc(reason)}",
+            parse_mode=HTML,
+        )
+    except Exception:
+        log.exception("Не удалось написать игроку %s", info["uid"])
+        delivered = False
+    if m.get("vip") == rev.get("code"):
+        m["vip_sent"] = False  # присылаем код ещё раз, снова с кнопками
+        await deliver_vip(ctx, m, notify_host=False)
     try:
         await ctx.bot.edit_message_text(
             f"{info['text']}\n\n❌ Отклонил: {esc(admin.full_name)}\nПричина: {esc(reason)}",
@@ -1880,20 +2159,35 @@ def vip_prompt(m: dict, uid: int, note: str = ""):
     return text, InlineKeyboardMarkup(rows)
 
 
-async def deliver_vip(ctx: ContextTypes.DEFAULT_TYPE, m: dict):
+def vip_recv_kb(mid: int) -> InlineKeyboardMarkup:
+    """Кнопки под полученным VIP-кодом."""
+    return InlineKeyboardMarkup(
+        [
+            [Btn("🔁 Сменить VIP-код", callback_data=f"vs:{mid}")],
+            [Btn("❌ Неправильный VIP-код", callback_data=f"vw:{mid}")],
+        ]
+    )
+
+
+async def deliver_vip(ctx: ContextTypes.DEFAULT_TYPE, m: dict, notify_host: bool = True):
     """Отправляет сохранённый VIP-код игроку, отписавшемуся за соперника хоста."""
     code, guest, host = m.get("vip"), m.get("guest_uid"), m.get("host_uid")
     if not code or not guest or m.get("vip_sent") or not m.get("vip_ok", True):
         return
+    gidx = team_of(m, guest)
+    if gidx and (m.get("rev", {}).get(f"s{gidx}") or {}).get("st") == "pending":
+        return  # отпись соперника ещё на проверке у админа - код отправим после одобрения
     try:
         await ctx.bot.send_message(
             guest,
-            f"🔑 <b>VIP-код</b> для матча {match_title(m)}:\n\n<code>{esc(code)}</code>",
+            f"🔑 <b>VIP-код</b> для матча {match_title(m)}:\n\n<code>{esc(code)}</code>\n\n"
+            "Код не подходит? Нажмите «❌ Неправильный VIP-код». Хотите создать свой сервер — «🔁 Сменить VIP-код».",
             parse_mode=HTML,
+            reply_markup=vip_recv_kb(m["id"]),
         )
     except Exception:
         log.exception("Не удалось отправить VIP-код по матчу #%s", m["id"])
-        if host:
+        if host and notify_host:
             try:
                 await ctx.bot.send_message(
                     host, "⚠️ Не удалось отправить VIP-код сопернику (возможно, он не запускал бота). Передайте код вручную."
@@ -1903,7 +2197,7 @@ async def deliver_vip(ctx: ContextTypes.DEFAULT_TYPE, m: dict):
         return
     m["vip_sent"] = True
     save()
-    if host:
+    if host and notify_host:
         try:
             await ctx.bot.send_message(host, "✅ VIP-код отправлен сопернику.", reply_markup=BACK_KB)
         except Exception:
@@ -2028,6 +2322,7 @@ async def on_sign_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await safe_answer(q)
     touch(update)
+    ctx.user_data.pop("res", None)
     uid = q.from_user.id
     parts = q.data.split(":")
     if parts[0] == "signmenu":
@@ -2104,11 +2399,13 @@ def revoke_sign(m: dict, idx: int, uid: int):
             m.pop(k, None)
     if m.get("guest_uid") == uid:
         m.pop("guest_uid", None)
+        m.pop("vip_sent", None)  # следующему отписавшемуся код должен уйти заново
     for k in ("swapped", "hand_pending"):
         m.pop(k, None)
     db["await_vip"].pop(str(uid), None)
     m.get("rev", {}).pop(f"s{idx}", None)
     m.get("rev", {}).pop("v", None)
+    m.get("rev", {}).pop("w", None)
 
 
 async def apply_reject(ctx, m: dict, kind: str, idx: int, uid: int, reason: str, banned: bool = False) -> bool:
@@ -2179,6 +2476,8 @@ async def on_review_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await refresh_invite(ctx, m)
         if kind == "v":
             await deliver_vip(ctx, m)
+        elif m.get("guest_uid") == uid:
+            await deliver_vip(ctx, m)  # отпись соперника хоста одобрена - можно отправить VIP-код
         elif m.get("host_uid") == uid and idx == m.get("key") and not m.get("vip"):
             # отпись хоста принята — теперь просим VIP-код
             db["await_vip"][str(uid)] = m["id"]
@@ -2205,7 +2504,7 @@ async def on_review_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ctx.bot_data.setdefault("reasons", {})[admin.id] = {
             "kind": kind, "mid": mid, "idx": idx, "uid": uid,
             "chat": q.message.chat_id, "msg_id": q.message.message_id,
-            "prompt_id": prompt.message_id, "text": base,
+            "prompt_id": prompt.message_id, "text": base, "ts": time.time(),
         }
 
     elif act == "b":
@@ -2229,12 +2528,16 @@ async def on_review_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def finish_reject(update: Update, ctx: ContextTypes.DEFAULT_TYPE, reason: str):
     """Админ прислал причину отклонения."""
     admin = update.effective_user
-    info = ctx.bot_data.get("reasons", {}).pop(admin.id, None)
+    info = reason_info(ctx, admin.id)
     if not info:
         return
+    ctx.bot_data["reasons"].pop(admin.id, None)
     reason = reason.strip()[:500]
     if info.get("kind") == "res":
         await finish_result_reject(update, ctx, info, reason)
+        return
+    if info.get("kind") == "w":
+        await finish_wrong_reject(update, ctx, info, reason)
         return
     m = find_match(info["mid"])
     key = "v" if info["kind"] == "v" else f"s{info['idx']}"
@@ -2261,7 +2564,7 @@ async def finish_reject(update: Update, ctx: ContextTypes.DEFAULT_TYPE, reason: 
 async def on_reason_group(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """Реплай админа на запрос причины в группе."""
     msg = update.message
-    info = ctx.bot_data.get("reasons", {}).get(update.effective_user.id)
+    info = reason_info(ctx, update.effective_user.id)
     if not info or not msg.reply_to_message:
         return
     if msg.chat_id != info["chat"] or msg.reply_to_message.message_id != info["prompt_id"]:
@@ -2272,11 +2575,15 @@ async def on_reason_group(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def on_vip_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """Текст в личке от игрока, у которого бот ждёт VIP-код."""
     uid = update.effective_user.id
-    if uid in ctx.bot_data.get("reasons", {}) and is_admin(uid):
+    if is_admin(uid) and reason_info(ctx, uid):
         await finish_reject(update, ctx, update.message.text or "")
         return
     mid = db["await_vip"].get(str(uid))
     if not mid:
+        if res_active(ctx):  # игрок в диалоге отправки результата - это подпись
+            await res_caption(update, ctx)
+        return
+    if is_banned(uid):
         return
     m = find_match(mid)
     if not m or m.get("host_uid") != uid or m.get("vip"):
@@ -2301,6 +2608,7 @@ async def on_host_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """Передача хоста: hh — запрос, hy — принять, hn — отклонить."""
     q = update.callback_query
     uid = q.from_user.id
+    ctx.user_data.pop("res", None)
     action, mid_s = q.data.split(":")
     m = find_match(int(mid_s))
     if not m:
@@ -2678,22 +2986,11 @@ def main():
             allow_reentry=True,
         )
     )
-    app.add_handler(
-        ConversationHandler(
-            entry_points=[CallbackQueryHandler(res_start, pattern="^res$")],
-            states={
-                RS_WAIT: [
-                    MessageHandler(filters.PHOTO & private, res_photo),
-                    MessageHandler(private_text, res_caption),
-                    MessageHandler(filters.Document.IMAGE & private, res_other),
-                    CallbackQueryHandler(res_send, pattern="^rssend$"),
-                    CallbackQueryHandler(res_clear, pattern="^rsclr$"),
-                ]
-            },
-            fallbacks=cancel_fallbacks,
-            allow_reentry=True,
-        )
-    )
+    app.add_handler(CallbackQueryHandler(res_start, pattern="^res$"))
+    app.add_handler(CallbackQueryHandler(res_send, pattern="^rssend$"))
+    app.add_handler(CallbackQueryHandler(res_clear, pattern="^rsclr$"))
+    app.add_handler(MessageHandler(filters.PHOTO & private, res_photo))
+    app.add_handler(MessageHandler(filters.Document.IMAGE & private, res_other))
     app.add_handler(CallbackQueryHandler(panel_gate), group=-1)
     app.add_handler(CommandHandler(["start", "menu"], cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
@@ -2714,6 +3011,8 @@ def main():
     app.add_handler(CallbackQueryHandler(on_sign_cb, pattern=r"^(signmenu|dosign:\d+(:\d+)?)$"))
     app.add_handler(CallbackQueryHandler(on_host_cb, pattern=r"^(hh|hy|hn|vc|ve):\d+$"))
     app.add_handler(CallbackQueryHandler(on_review_cb, pattern=r"^rv:[arb]:[sv]:\d+:\d+$"))
+    app.add_handler(CallbackQueryHandler(on_vipfix_cb, pattern=r"^(vs|vw):\d+$"))
+    app.add_handler(CallbackQueryHandler(on_wrong_cb, pattern=r"^rw:[arb]:\d+$"))
     app.add_handler(CallbackQueryHandler(on_result_cb, pattern=r"^rr:[arb]:\d+$"))
     app.add_handler(CallbackQueryHandler(on_reason_cancel, pattern="^rrcancel$"))
     app.add_handler(CallbackQueryHandler(on_ban_cb, pattern=r"^(ban|unban):\d+$"))
